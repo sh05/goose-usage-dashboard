@@ -78,3 +78,24 @@ python3 -I -m unittest discover -s tests   # ネットワークに出ない単�
 ## ライセンス
 
 [Apache License 2.0](LICENSE)
+
+## 常駐 exporter（HTTP / ファイル）
+
+`exporter.py` はバックグラウンドで定期取得し、リクエストごとに上流 API を呼びません。Python 標準ライブラリだけで動作します。
+
+```sh
+python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
+  --app-file "$HOME/.local/share/goose/apps/ai-usage-dashboard.html" \
+  --prom-file "$HOME/.cache/goose-usage-dashboard/usage.prom" \
+  --json-file "$HOME/.cache/goose-usage-dashboard/usage.json"
+```
+
+- `/` ダッシュボード、`/metrics` Prometheus テキスト、`/usage.json` JSON、`/healthz` プロセスの生存確認。
+- `--host 0.0.0.0` で LAN の IPv4 インターフェースからアクセスできます。**認証・TLS はありません。LAN 内の接続可能な人は使用量を閲覧できます。信頼できるネットワークとファイアウォールで制限し、インターネットに公開しないでください。** 機微なネットワークでは localhost や認証付きプロキシを使用してください。
+- メールアドレスは既定で非公開。`--email claude=you@example.com` のように表示用の値を指定すると、HTML と JSON に含まれ、LAN からも見えます。この引数は認証やアカウント選択には使いません。`--include-email` は API から得たアドレスも公開します。引数はプロセス一覧から見えることにも注意してください。
+- `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP からの直接取得や CLI `--print` / `--check-auth` は別プロセスであり、追加の API リクエストを発生させます。
+- `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。
+- OTLP Push は **未実装** です。`--otlp-endpoint` を指定すると起動エラーになります。OTLP が必要なら既存の Prometheus 対応 Collector で `/metrics` を収集・転送できます。
+- ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は Antigravity を起動してログインしてください。ログイン操作やトークン更新は本プログラムが代行しません。
+
+macOS の LaunchAgent の例は `examples/exporter.launchd.plist.template` を参照してください。ログイン中のユーザーセッションで実行されるため、ログアウト中や Mac のスリープ中は更新されません。LAN アクセスには macOS のファイアウォール設定も確認してください。

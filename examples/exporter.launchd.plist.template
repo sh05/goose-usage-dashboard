@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.example.ai-usage-exporter</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/python3</string><string>-I</string>
+    <string>PROJECT_DIR/exporter.py</string>
+    <string>--host</string><string>127.0.0.1</string>
+    <string>--port</string><string>9477</string>
+    <string>--interval</string><string>120</string>
+    <string>--app-file</string><string>HOME_DIR/.local/share/goose/apps/ai-usage-dashboard.html</string>
+    <string>--prom-file</string><string>HOME_DIR/.cache/goose-usage-dashboard/usage.prom</string>
+    <string>--json-file</string><string>HOME_DIR/.cache/goose-usage-dashboard/usage.json</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>HOME_DIR/Library/Logs/ai-usage-exporter.log</string>
+  <key>StandardErrorPath</key><string>HOME_DIR/Library/Logs/ai-usage-exporter.log</string>
+</dict></plist>

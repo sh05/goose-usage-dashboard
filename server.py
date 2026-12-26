@@ -577,14 +577,23 @@ def load_disk_cache() -> dict:
 
 
 def save_disk_cache(d: dict):
+    import tempfile
+    tmp = None
     try:
         CFG.cache_dir.mkdir(parents=True, exist_ok=True)
-        tmp = CFG.cache_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False))
-        os.chmod(tmp, 0o600)
-        tmp.replace(CFG.cache_file)
+        fd, tmp = tempfile.mkstemp(prefix=".last-", dir=CFG.cache_dir)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, CFG.cache_file)
+        tmp = None
     except Exception as e:  # noqa: BLE001
         log("cache save failed", e)
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def snapshot(force: bool = False) -> dict:

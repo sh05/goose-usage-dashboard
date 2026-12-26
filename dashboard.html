@@ -362,7 +362,7 @@
         if (!d) d = await loadSnapshot();
       }
       setData(d);
-      if (force) toast("✓ 最新の使用量を取得しました");
+      if (force) toast(isHttpStandalone ? "✓ 保存済みの最新データを表示しました" : "✓ 使用量データを更新しました");
     } catch (e) {
       setStatus("取得失敗", "var(--bad)");
       $("#meta").textContent = "取得失敗: " + e.message;

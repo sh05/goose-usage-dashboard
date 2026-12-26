@@ -1,0 +1,921 @@
+#!/usr/bin/env python3
+"""AI Usage Dashboard — goose 用 MCP App 拡張 (stdio, Python 標準ライブラリのみ)
+
+ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の 5 時間ウィンドウ使用量を
+1 つのダッシュボードに表示する。
+
+データ取得元（既定値。すべて引数 / 環境変数で変更できる。`--help` を参照）:
+  * ChatGPT : https://chatgpt.com/backend-api/wham/usage
+              トークン: ~/.config/goose/chatgpt_codex/tokens.json または $CODEX_HOME/auth.json
+  * Claude  : https://api.anthropic.com/api/oauth/usage
+              トークン: macOS キーチェーン "Claude Code-credentials" または ~/.claude/.credentials.json
+  * Google  : 起動中の Antigravity language_server のローカル API (GetUserStatus)
+
+トークンのリフレッシュは行わない（リフレッシュトークンのローテーションで
+各 CLI のログイン状態を壊さないため）。期限切れの場合は再ログインを促す。
+"""
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+SERVER_NAME = "usage-dashboard"
+SERVER_VERSION = "0.2.0"
+UI_URI = "ui://usage-dashboard/main"
+HERE = Path(__file__).resolve().parent
+HOME = Path.home()
+UA = "goose-usage-dashboard/" + SERVER_VERSION
+ENV_PREFIX = "AI_USAGE_"
+ALL_PROVIDERS = ("chatgpt", "claude", "google")
+
+
+@dataclass
+class Config:
+    """実行時に注入できる設定。優先順位は コマンドライン引数 > 環境変数 (AI_USAGE_*) > 既定値。"""
+
+    providers: list = field(default_factory=lambda: list(ALL_PROVIDERS))
+    cache_dir: Path = HOME / ".cache" / "goose-usage-dashboard"
+    http_timeout: float = 15.0
+    min_fetch_interval: float = 30.0  # 秒。これより短い間隔の再取得はキャッシュを返す
+    include_email: bool = False  # 既定ではメールアドレスを出力しない
+    chatgpt_usage_url: str = "https://chatgpt.com/backend-api/wham/usage"
+    goose_chatgpt_tokens: Path = HOME / ".config/goose/chatgpt_codex/tokens.json"
+    codex_home: Path = Path(os.environ.get("CODEX_HOME", HOME / ".codex"))
+    claude_usage_url: str = "https://api.anthropic.com/api/oauth/usage"
+    claude_keychain_service: str = "Claude Code-credentials"
+    claude_credentials_file: Path = HOME / ".claude/.credentials.json"
+    antigravity_daemon_dir: Path = HOME / ".gemini/antigravity/daemon"
+    antigravity_host: str = "127.0.0.1"
+    locale: str = "ja"
+
+    @property
+    def cache_file(self) -> Path:
+        return self.cache_dir / "last.json"
+
+
+# (属性名, 引数, 型, 説明)。環境変数名は ENV_PREFIX + 属性名の大文字。
+CONFIG_OPTIONS = [
+    ("providers", "--providers", "list", "取得するサービス（カンマ区切り。chatgpt,claude,google）"),
+    ("cache_dir", "--cache-dir", "path", "前回成功値のキャッシュを置くディレクトリ"),
+    ("http_timeout", "--http-timeout", "float", "HTTP のタイムアウト（秒）"),
+    ("min_fetch_interval", "--min-fetch-interval", "float", "この秒数以内の再取得はキャッシュを返す"),
+    ("chatgpt_usage_url", "--chatgpt-usage-url", "str", "ChatGPT (Codex) の使用量 API の URL"),
+    ("goose_chatgpt_tokens", "--goose-chatgpt-tokens", "path", "goose の ChatGPT トークンファイル"),
+    ("codex_home", "--codex-home", "path", "Codex CLI のホーム（auth.json を探す）"),
+    ("claude_usage_url", "--claude-usage-url", "str", "Claude の使用量 API の URL"),
+    ("claude_keychain_service", "--claude-keychain-service", "str", "Claude Code の認証情報を探す macOS キーチェーンのサービス名"),
+    ("claude_credentials_file", "--claude-credentials-file", "path", "キーチェーンにない場合に読む Claude の認証情報ファイル"),
+    ("antigravity_daemon_dir", "--antigravity-daemon-dir", "path", "Antigravity の hub_*.json があるディレクトリ"),
+    ("antigravity_host", "--antigravity-host", "str", "Antigravity のローカル API のホスト"),
+    ("locale", "--locale", "str", "Antigravity API に渡す locale"),
+]
+
+
+def _convert(kind: str, raw):
+    if kind == "list":
+        items = [x.strip().lower() for x in str(raw).split(",") if x.strip()]
+        bad = [x for x in items if x not in ALL_PROVIDERS]
+        if bad:
+            raise ValueError(f"未知の provider です: {', '.join(bad)}（利用可能: {', '.join(ALL_PROVIDERS)}）")
+        return items
+    if kind == "path":
+        return Path(str(raw)).expanduser()
+    if kind == "float":
+        return float(raw)
+    return str(raw)
+
+
+def env_name(attr: str) -> str:
+    return ENV_PREFIX + attr.upper()
+
+
+def config_from_env(environ=None) -> Config:
+    environ = os.environ if environ is None else environ
+    cfg = Config()
+    for attr, _flag, kind, _help in CONFIG_OPTIONS:
+        v = environ.get(env_name(attr))
+        if v not in (None, ""):
+            setattr(cfg, attr, _convert(kind, v))
+    v = environ.get(env_name("include_email"))
+    if v not in (None, ""):
+        cfg.include_email = v.strip().lower() in ("1", "true", "yes", "on")
+    return cfg
+
+
+def add_config_args(ap) -> None:
+    g = ap.add_argument_group("設定（環境変数 AI_USAGE_<名前> でも指定可）")
+    for attr, flag, _kind, help_ in CONFIG_OPTIONS:
+        g.add_argument(flag, dest=f"cfg_{attr}", default=None, metavar=attr.upper(),
+                       help=f"{help_}（環境変数 {env_name(attr)}）")
+    g.add_argument("--include-email", dest="cfg_include_email", action="store_true", default=None,
+                   help=f"API が返すメールアドレスを出力に含める（環境変数 {env_name('include_email')}=1）")
+    g.add_argument("--hide-email", dest="cfg_include_email", action="store_false",
+                   help="メールアドレスを出力しない（既定）")
+
+
+def config_from_args(args, environ=None) -> Config:
+    cfg = config_from_env(environ)
+    for attr, _flag, kind, _help in CONFIG_OPTIONS:
+        v = getattr(args, f"cfg_{attr}", None)
+        if v is not None:
+            setattr(cfg, attr, _convert(kind, v))
+    v = getattr(args, "cfg_include_email", None)
+    if v is not None:
+        cfg.include_email = v
+    return cfg
+
+
+CFG = Config()
+
+
+def configure(cfg: Config) -> None:
+    """実行時の設定を差し替える。キャッシュも破棄する。"""
+    global CFG, _mem_cache
+    CFG = cfg
+    _mem_cache = {}
+
+
+def log(*a):
+    print("[usage-dashboard]", *a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- utils
+def now_ts() -> float:
+    return time.time()
+
+
+def iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def parse_iso(s: str | None) -> float | None:
+    if not s:
+        return None
+    try:
+        s = s.replace("Z", "+00:00")
+        # Python 3.9 の fromisoformat はマイクロ秒 6 桁超を扱えないため丸める
+        s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def jwt_exp(token: str) -> float | None:
+    try:
+        p = token.split(".")[1]
+        p += "=" * (-len(p) % 4)
+        return float(json.loads(base64.urlsafe_b64decode(p)).get("exp"))
+    except Exception:
+        return None
+
+
+class FetchError(Exception):
+    def __init__(self, msg: str, kind: str = "error", hint: str | None = None):
+        super().__init__(msg)
+        self.kind = kind  # error | auth | offline
+        self.hint = hint
+
+
+AUTH_GUIDES = {
+    "chatgpt": {
+        "loginCommand": "codex login",
+        "steps": [
+            "ターミナルで `codex login` を実行し、ブラウザで ChatGPT アカウントにログインしてください。",
+            "goose をお使いの場合は、goose の設定から ChatGPT (Codex) で再ログインすることでも更新できます。",
+        ],
+    },
+    "claude": {
+        "loginCommand": "claude",
+        "steps": [
+            "ターミナルで `claude` を起動してください（未ログインならログイン案内に従ってください）。",
+            "トークン期限切れの場合も、`claude` を一度起動すると macOS キーチェーンの認証情報が更新されます。",
+        ],
+    },
+    "google": {
+        "loginCommand": "open -a Antigravity",
+        "steps": [
+            "Antigravity アプリを起動し、Google アカウントでログインした状態にしてください。",
+            "起動済みの場合は数秒待ってから再取得してください（ローカル API を自動検出します）。",
+        ],
+    },
+}
+
+
+def auth_guide_text(pid: str) -> str | None:
+    g = AUTH_GUIDES.get(pid)
+    if not g:
+        return None
+    return " ".join(g["steps"])
+
+
+def http_json(url, headers=None, data=None, context=None):
+    h = {"User-Agent": UA, "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        h.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, headers=h, data=body)
+    try:
+        with urllib.request.urlopen(req, timeout=CFG.http_timeout, context=context) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")[:200]
+        if e.code in (401, 403):
+            raise FetchError(f"認証エラー (HTTP {e.code})。再ログインしてください。", "auth")
+        if e.code == 429:
+            raise FetchError("レート制限中 (HTTP 429)。しばらく待って再取得してください。", "rate_limit")
+        raise FetchError(f"HTTP {e.code}: {detail}")
+    except urllib.error.URLError as e:
+        raise FetchError(f"接続できません: {e.reason}", "offline")
+
+
+def window(label, used_pct, reset_ts, window_sec=None, primary=False):
+    used = None if used_pct is None else max(0.0, min(100.0, float(used_pct)))
+    return {
+        "label": label,
+        "usedPercent": used,
+        "resetsAt": iso(reset_ts),
+        "windowSeconds": window_sec,
+        "primary": primary,
+    }
+
+
+# --------------------------------------------------------------------------- ChatGPT
+def chatgpt_tokens():
+    cands = []
+    p = CFG.goose_chatgpt_tokens
+    if p.exists():
+        try:
+            t = json.loads(p.read_text())
+            cands.append(("goose", t.get("access_token"), t.get("account_id")))
+        except Exception:
+            pass
+    p = CFG.codex_home / "auth.json"
+    if p.exists():
+        try:
+            t = json.loads(p.read_text()).get("tokens") or {}
+            cands.append(("codex", t.get("access_token"), t.get("account_id")))
+        except Exception:
+            pass
+    cands = [c for c in cands if c[1]]
+    # 有効期限が最も先のトークンを優先
+    cands.sort(key=lambda c: jwt_exp(c[1]) or 0, reverse=True)
+    return cands
+
+
+def fetch_chatgpt():
+    cands = chatgpt_tokens()
+    if not cands:
+        raise FetchError(
+            "ChatGPT の認証情報が見つかりません（`codex login` してください）。",
+            "auth",
+            hint=auth_guide_text("chatgpt"),
+        )
+    src, token, account = cands[0]
+    exp = jwt_exp(token)
+    if exp and exp < now_ts():
+        raise FetchError(
+            "ChatGPT のトークンが期限切れです。Codex CLI / goose で再ログインしてください。",
+            "auth",
+            hint=auth_guide_text("chatgpt"),
+        )
+    h = {"Authorization": f"Bearer {token}"}
+    if account:
+        h["ChatGPT-Account-Id"] = account
+    try:
+        d = http_json(CFG.chatgpt_usage_url, h)
+    except FetchError as e:
+        if e.kind == "auth" and not e.hint:
+            e.hint = auth_guide_text("chatgpt")
+        raise
+    rl = d.get("rate_limit") or {}
+    wins = []
+    for key, primary in (("primary_window", True), ("secondary_window", False)):
+        w = rl.get(key)
+        if not w:
+            continue
+        sec = w.get("limit_window_seconds")
+        label = "5時間" if sec == 18000 else ("週間" if sec == 604800 else f"{round((sec or 0) / 3600)}時間")
+        wins.append(window(label, w.get("used_percent"), w.get("reset_at"), sec, primary))
+    return {
+        "plan": (d.get("plan_type") or "").capitalize() or None,
+        "account": d.get("email"),
+        "limitReached": bool(rl.get("limit_reached")),
+        "windows": wins,
+        "source": f"wham/usage ({src} token)",
+    }
+
+
+# --------------------------------------------------------------------------- Claude
+def claude_creds():
+    try:
+        raw = subprocess.run(
+            ["security", "find-generic-password", "-s", CFG.claude_keychain_service, "-w"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout.strip()
+        if raw:
+            return json.loads(raw).get("claudeAiOauth"), "keychain"
+    except Exception:
+        pass
+    p = CFG.claude_credentials_file
+    if p.exists():
+        try:
+            return json.loads(p.read_text()).get("claudeAiOauth"), "file"
+        except Exception:
+            pass
+    return None, None
+
+
+def fetch_claude():
+    c, src = claude_creds()
+    if not c or not c.get("accessToken"):
+        raise FetchError(
+            "Claude Code の認証情報が見つかりません（`claude` でログインしてください）。",
+            "auth",
+            hint=auth_guide_text("claude"),
+        )
+    exp = c.get("expiresAt")
+    if exp and exp / 1000 < now_ts():
+        raise FetchError(
+            "Claude のトークンが期限切れです。`claude` を一度起動すると更新されます。",
+            "auth",
+            hint=auth_guide_text("claude"),
+        )
+    try:
+        d = http_json(
+            CFG.claude_usage_url,
+            {"Authorization": f"Bearer {c['accessToken']}", "anthropic-beta": "oauth-2025-04-20"},
+        )
+    except FetchError as e:
+        if e.kind == "auth" and not e.hint:
+            e.hint = auth_guide_text("claude")
+        raise
+    wins = []
+    fh = d.get("five_hour")
+    if fh:
+        wins.append(window("5時間", fh.get("utilization"), parse_iso(fh.get("resets_at")), 18000, True))
+    for key, label in (("seven_day", "週間"), ("seven_day_opus", "週間 (Opus)"), ("seven_day_sonnet", "週間 (Sonnet)")):
+        w = d.get(key)
+        if w:
+            wins.append(window(label, w.get("utilization"), parse_iso(w.get("resets_at")), 604800))
+    sub = c.get("subscriptionType")
+    return {
+        "plan": sub.capitalize() if sub else None,
+        "account": None,
+        "limitReached": any((w["usedPercent"] or 0) >= 100 for w in wins),
+        "windows": wins,
+        "source": f"oauth/usage ({src})",
+    }
+
+
+# --------------------------------------------------------------------------- Google (Antigravity)
+def antigravity_daemon_servers():
+    """Antigravity 2.35+ は CSRF トークンを stdin で渡すため引数に出ない。
+    代わりに <antigravity_daemon_dir>/hub_<port>.json に pid / ポート / トークンが書かれる。"""
+    servers = []
+    for f in sorted(CFG.antigravity_daemon_dir.glob("hub_*.json")):
+        try:
+            d = json.loads(f.read_text())
+            pid, token = int(d["pid"]), d["csrfToken"]
+            os.kill(pid, 0)  # 生存確認（古いファイルを除外）
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        ports = [str(d[k]) for k in ("httpsPort", "httpPort") if d.get(k)]
+        if token and ports:
+            servers.append((token, ports))
+    return servers
+
+
+def antigravity_servers():
+    servers = antigravity_daemon_servers()
+    if servers:
+        return servers
+    out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=10).stdout
+    servers = []
+    for line in out.splitlines():
+        if "language_server" not in line or "--csrf_token" not in line:
+            continue
+        if "antigravity" not in line.lower():
+            continue
+        m = re.search(r"--csrf_token[= ](\S+)", line)
+        if not m:
+            continue
+        pid = line.split()[0]
+        lsof = subprocess.run(
+            ["lsof", "-nP", "-a", "-p", pid, "-iTCP", "-sTCP:LISTEN"],
+            capture_output=True, text=True, timeout=10,
+        ).stdout
+        ports = sorted(set(re.findall(re.escape(CFG.antigravity_host) + r":(\d+) \(LISTEN\)", lsof)))
+        servers.append((m.group(1), ports))
+    return servers
+
+
+QUOTA_WINDOWS = {"5h": ("5時間", 18000), "weekly": ("週間", 604800)}
+
+
+def quota_summary_windows(summary: dict) -> list:
+    """RetrieveUserQuotaSummary の応答を表示用の枠に変換する。
+    グループ名・枠の種類は API の返す値をそのまま使い、モデル名には依存しない。"""
+    wins = []
+    for g in (summary.get("response") or {}).get("groups") or []:
+        group = g.get("displayName") or "?"
+        for b in g.get("buckets") or []:
+            kind, sec = QUOTA_WINDOWS.get(
+                b.get("window"), (b.get("displayName") or b.get("window") or "?", None))
+            rem = float(b.get("remainingFraction") or 0)  # フィールド省略 = 0 (proto3)
+            wins.append(window(f"{group} · {kind}", (1 - rem) * 100, parse_iso(b.get("resetTime")), sec, sec == 18000))
+    wins.sort(key=lambda w: (not w["primary"], -w["usedPercent"], w["label"]))
+    return wins
+
+
+def fetch_google():
+    servers = antigravity_servers()
+    if not servers:
+        raise FetchError(
+            "Antigravity が起動していません。起動すると Google AI Pro のクォータを取得できます。",
+            "offline",
+            hint=auth_guide_text("google"),
+        )
+    ctx = ssl._create_unverified_context()  # localhost の自己署名証明書
+    body = {"metadata": {"ideName": "antigravity", "extensionName": "antigravity", "locale": CFG.locale}}
+    last_err = None
+    data = None
+    endpoint = None
+    for token, ports in servers:
+        for port in ports:
+            for scheme in ("https", "http"):
+                try:
+                    data = http_json(
+                        f"{scheme}://{CFG.antigravity_host}:{port}/exa.language_server_pb.LanguageServerService/GetUserStatus",
+                        {"X-Codeium-Csrf-Token": token, "Connect-Protocol-Version": "1"},
+                        data=body, context=ctx if scheme == "https" else None,
+                    )
+                    endpoint = (scheme, port, token)
+                    break
+                except Exception as e:  # noqa: BLE001
+                    last_err = e
+            if data:
+                break
+        if data:
+            break
+    if not data:
+        raise FetchError(f"Antigravity の API に接続できません: {last_err}", "offline")
+
+    us = data.get("userStatus") or {}
+    plan = ((us.get("planStatus") or {}).get("planInfo") or {}).get("planName")
+    tier = (us.get("userTier") or {}).get("name") if isinstance(us.get("userTier"), dict) else None
+    scheme, port, token = endpoint
+
+    # 枠（グループ × 5時間/週間）単位の集計。モデル別クォータは最も厳しい枠しか返さず、
+    # 週間枠が厳しいと 5 時間枠が見えなくなるため、こちらを優先する。
+    # forceRefresh を付けないと language server 内の古いキャッシュが返る。
+    try:
+        wins = quota_summary_windows(http_json(
+            f"{scheme}://{CFG.antigravity_host}:{port}/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary",
+            {"X-Codeium-Csrf-Token": token, "Connect-Protocol-Version": "1"},
+            data={**body, "forceRefresh": True}, context=ctx if scheme == "https" else None,
+        ))
+        if wins:
+            return {
+                "plan": plan or tier or None,
+                "account": us.get("email"),
+                "limitReached": any(w["usedPercent"] >= 100 for w in wins),
+                "windows": wins,
+                "source": "Antigravity ローカル API",
+            }
+    except Exception as e:  # noqa: BLE001
+        log("RetrieveUserQuotaSummary failed, using per-model quota", e)
+
+    # 以下は集計 API が使えない場合のフォールバック（モデル別）
+    configs = (us.get("cascadeModelConfigData") or {}).get("clientModelConfigs") or []
+    # GetUserStatus のクォータは language server 内のキャッシュで古いことがある。
+    # GetCascadeModelConfigData はサーバーから最新値を取り直すので、取れればそちらを使う。
+    try:
+        fresh = http_json(
+            f"{scheme}://{CFG.antigravity_host}:{port}/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData",
+            {"X-Codeium-Csrf-Token": token, "Connect-Protocol-Version": "1"},
+            data=body, context=ctx if scheme == "https" else None,
+        )
+        if fresh.get("clientModelConfigs"):
+            configs = fresh["clientModelConfigs"]
+    except Exception as e:  # noqa: BLE001
+        log("GetCascadeModelConfigData failed, using GetUserStatus quota", e)
+
+    # "Gemini 3.8 Flash (High)" → "Gemini 3.8 Flash" のようにモデルファミリーで集約
+    groups: dict[str, dict] = {}
+    for m in configs:
+        q = m.get("quotaInfo")
+        label = m.get("label") or m.get("modelOrAlias", {}).get("model") or "?"
+        if not q:
+            continue
+        fam = re.sub(r"\s*\((High|Medium|Low|Thinking|Fast)\)\s*$", "", label, flags=re.I)
+        rem = q.get("remainingFraction")
+        rem = 0.0 if rem is None else float(rem)  # フィールド省略 = 0 (proto3)
+        reset = parse_iso(q.get("resetTime"))
+        g = groups.setdefault(fam, {"remaining": 1.0, "reset": reset})
+        if rem < g["remaining"]:
+            g["remaining"] = rem
+        if reset and (g["reset"] is None or reset < g["reset"]):
+            g["reset"] = reset
+
+    t = now_ts()
+    wins = []
+    for fam, g in groups.items():
+        reset = g["reset"]
+        # 5h 枠のモデルはリセットまで 5h 以内、それ以外（週次など）は 5h 超
+        is_5h = reset is not None and (reset - t) <= 5 * 3600 + 120
+        wins.append({
+            **window(fam, (1 - g["remaining"]) * 100, reset, 18000 if is_5h else None, is_5h),
+            "kind": "5時間" if is_5h else "長期",
+        })
+    wins.sort(key=lambda w: (not w["primary"], -(w["usedPercent"] or 0), w["label"]))
+    return {
+        "plan": plan or tier or None,
+        "account": us.get("email"),
+        "limitReached": any((w["usedPercent"] or 0) >= 100 for w in wins if w["primary"]),
+        "windows": wins,
+        "perModel": True,
+        "source": "Antigravity ローカル API",
+    }
+
+
+# --------------------------------------------------------------------------- 集約
+PROVIDERS = [
+    ("chatgpt", "ChatGPT", fetch_chatgpt),
+    ("claude", "Claude", fetch_claude),
+    ("google", "Google AI Pro", fetch_google),
+]
+
+
+def enabled_providers():
+    return [p for p in PROVIDERS if p[0] in CFG.providers]
+_lock = threading.Lock()
+_mem_cache: dict = {}
+
+
+def load_disk_cache() -> dict:
+    try:
+        return json.loads(CFG.cache_file.read_text())
+    except Exception:
+        return {}
+
+
+def save_disk_cache(d: dict):
+    try:
+        CFG.cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = CFG.cache_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False))
+        os.chmod(tmp, 0o600)
+        tmp.replace(CFG.cache_file)
+    except Exception as e:  # noqa: BLE001
+        log("cache save failed", e)
+
+
+def snapshot(force: bool = False) -> dict:
+    global _mem_cache
+    with _lock:
+        if not force and _mem_cache and now_ts() - _mem_cache.get("_ts", 0) < CFG.min_fetch_interval:
+            return _mem_cache["data"]
+        prev = {p["id"]: p for p in (load_disk_cache().get("providers") or [])}
+
+        def run(item):
+            pid, name, fn = item
+            base = {"id": pid, "name": name, "fetchedAt": iso(now_ts())}
+            try:
+                return {**base, "status": "ok", **fn()}
+            except FetchError as e:
+                res = {**base, "status": e.kind, "error": str(e)}
+                hint = e.hint or (auth_guide_text(pid) if e.kind in ("auth", "offline") else None)
+                if hint:
+                    res["hint"] = hint
+                guide = AUTH_GUIDES.get(pid)
+                if guide and e.kind in ("auth", "offline"):
+                    res["loginCommand"] = guide["loginCommand"]
+            except Exception as e:  # noqa: BLE001
+                res = {**base, "status": "error", "error": f"{type(e).__name__}: {e}"}
+            # 失敗時は前回成功値を「古いデータ」として添える
+            old = prev.get(pid)
+            if old and old.get("windows"):
+                res["stale"] = {k: old.get(k) for k in ("windows", "plan", "account", "fetchedAt", "perModel")}
+            return res
+
+        items = enabled_providers()
+        if not items:
+            results = []
+        else:
+            with ThreadPoolExecutor(max_workers=len(items)) as ex:
+                results = list(ex.map(run, items))
+
+        # 成功分だけディスクキャッシュを更新
+        merged = []
+        for r in results:
+            if r["status"] == "ok":
+                merged.append(r)
+            elif r["id"] in prev:
+                merged.append(prev[r["id"]] if prev[r["id"]].get("status") == "ok" else r)
+        save_disk_cache({"providers": merged})
+
+        data = {"generatedAt": iso(now_ts()), "providers": results}
+        _mem_cache = {"_ts": now_ts(), "data": data}
+        return data
+
+
+def parse_email_overrides(items: list[str] | None) -> dict[str, str]:
+    valid = {pid for pid, _, _ in PROVIDERS}
+    overrides: dict[str, str] = {}
+    for raw in items or []:
+        if "=" not in raw:
+            raise ValueError(
+                f"--email の形式が不正です: {raw!r}（例: --email chatgpt=you@example.com）"
+            )
+        pid, addr = raw.split("=", 1)
+        pid = pid.strip().lower()
+        addr = addr.strip()
+        if pid not in valid:
+            raise ValueError(
+                f"未知の provider です: {pid!r}（利用可能: {', '.join(sorted(valid))}）"
+            )
+        if not addr:
+            raise ValueError(f"--email の値が空です: {raw!r}")
+        overrides[pid] = addr
+    return overrides
+
+
+def apply_account_policy(
+    data: dict,
+    include_email: bool | None = None,
+    account_overrides: dict[str, str] | None = None,
+) -> dict:
+    """プライバシー配慮のため account (メールアドレス) の公開可否と上書きを適用する。"""
+    if include_email is None:
+        include_email = CFG.include_email
+    overrides = account_overrides or {}
+    providers = []
+    for p in data.get("providers") or []:
+        np = dict(p)
+        pid = np.get("id")
+        if pid in overrides:
+            np["account"] = overrides[pid]
+        elif not include_email:
+            np["account"] = None
+        if isinstance(np.get("stale"), dict):
+            st = dict(np["stale"])
+            if pid in overrides:
+                st["account"] = overrides[pid]
+            elif not include_email:
+                st["account"] = None
+            np["stale"] = st
+        providers.append(np)
+    return {**data, "providers": providers}
+
+
+def auth_status(data: dict) -> dict:
+    """各プロバイダの認証状態とログイン手順を構造化して返す。"""
+    items = []
+    for p in data.get("providers") or []:
+        pid = p.get("id")
+        guide = AUTH_GUIDES.get(pid) or {}
+        st = p.get("status")
+        entry = {
+            "id": pid,
+            "name": p.get("name"),
+            "status": st,
+            "authenticated": st == "ok",
+            "fetchedAt": p.get("fetchedAt"),
+        }
+        if st != "ok":
+            entry["error"] = p.get("error")
+            if p.get("hint"):
+                entry["hint"] = p["hint"]
+            if guide.get("loginCommand"):
+                entry["loginCommand"] = guide["loginCommand"]
+            if guide.get("steps"):
+                entry["steps"] = list(guide["steps"])
+        items.append(entry)
+    return {
+        "generatedAt": data.get("generatedAt"),
+        "allOk": all(x["authenticated"] for x in items),
+        "providers": items,
+    }
+
+
+def format_auth_report(data: dict) -> str:
+    """人間が読める形式で認証状態とログイン手順を返す。"""
+    st = auth_status(data)
+    lines = ["AI Usage Dashboard 認証チェック"]
+    for p in st["providers"]:
+        if p["authenticated"]:
+            lines.append(f"  [OK] {p['name']}")
+            continue
+        label = {"auth": "要ログイン", "offline": "未起動/オフライン", "rate_limit": "レート制限"}.get(
+            p["status"], "エラー"
+        )
+        lines.append(f"  [{label}] {p['name']}: {p.get('error') or p['status']}")
+        if p.get("loginCommand"):
+            lines.append(f"    コマンド: {p['loginCommand']}")
+        for step in p.get("steps") or []:
+            lines.append(f"    - {step}")
+        if not p.get("steps") and p.get("hint"):
+            lines.append(f"    - {p['hint']}")
+    return "\n".join(lines)
+
+
+def render_dashboard_html(data: dict, manifest: dict | None = None) -> str:
+    """dashboard.html にスナップショット JSON（および任意の GooseApp manifest）を埋め込んで返す。"""
+    snap = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    html = ui_html()
+    parts = []
+    if manifest is not None:
+        parts.append(
+            '  <script type="application/ld+json">\n'
+            + json.dumps(manifest, ensure_ascii=False, indent=2)
+            + "\n  </script>\n"
+        )
+    parts.append(f'  <script type="application/json" id="usage-snapshot">{snap}</script>\n</head>')
+    if html.count("</head>") != 1:
+        raise ValueError("dashboard.html must contain exactly one </head> tag")
+    return html.replace("</head>", "".join(parts))
+
+
+def summary_text(d: dict) -> str:
+    lines = ["AI 使用量（5時間ウィンドウ）"]
+    for p in d["providers"]:
+        if p["status"] != "ok":
+            lines.append(f"- {p['name']}: 取得失敗 — {p.get('error')}")
+            continue
+        prim = [w for w in p["windows"] if w.get("primary")]
+        if not prim:
+            lines.append(f"- {p['name']}: 5時間枠なし")
+            continue
+        multi = p.get("perModel") or len(prim) > 1
+        for w in prim[:4]:
+            label = f"{p['name']} / {w['label']}" if multi else p["name"]
+            lines.append(f"- {label}: {w['usedPercent']:.0f}% 使用, リセット {w['resetsAt']}")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- MCP (JSON-RPC over stdio)
+def ui_html() -> str:
+    return (HERE / "dashboard.html").read_text(encoding="utf-8")
+
+
+TOOLS = [
+    {
+        "name": "get_ai_usage",
+        "title": "AI 使用量を取得",
+        "description": "ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の 5 時間ウィンドウおよび週間の使用率とリセット時刻を取得し、ダッシュボードを表示する。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "description": "キャッシュ(30秒)を無視して再取得する"}
+            },
+        },
+        "annotations": {"readOnlyHint": True, "openWorldHint": True},
+        "_meta": {"ui": {"resourceUri": UI_URI}, "ui/resourceUri": UI_URI},
+    }
+]
+
+RESOURCE_META = {
+    "window": {"width": 1120, "height": 880, "resizable": True},
+    "ui": {"prefersBorder": False},
+}
+
+
+def handle(method: str, params: dict):
+    if method == "initialize":
+        return {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": SERVER_NAME, "title": "AI Usage Dashboard", "version": SERVER_VERSION},
+            "instructions": "get_ai_usage で ChatGPT / Claude / Google AI Pro の 5 時間使用量を取得できる。",
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        if name != "get_ai_usage":
+            raise ValueError(f"unknown tool: {name}")
+        d = apply_account_policy(snapshot(force=bool((params.get("arguments") or {}).get("force"))),
+                                 account_overrides=ACCOUNT_OVERRIDES)
+        return {"content": [{"type": "text", "text": summary_text(d)}], "structuredContent": d,
+                "_meta": {"ui": {"resourceUri": UI_URI}, "ui/resourceUri": UI_URI}}
+    if method == "resources/list":
+        return {"resources": [{
+            "uri": UI_URI,
+            "name": "AI Usage Dashboard",
+            "description": "ChatGPT / Claude / Google AI Pro の 5 時間ウィンドウ使用量ダッシュボード",
+            "mimeType": "text/html;profile=mcp-app",
+            "_meta": RESOURCE_META,
+        }]}
+    if method == "resources/read":
+        if params.get("uri") != UI_URI:
+            raise ValueError("resource not found")
+        return {"contents": [{
+            "uri": UI_URI,
+            "mimeType": "text/html;profile=mcp-app",
+            "text": ui_html(),
+            "_meta": RESOURCE_META,
+        }]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "prompts/list":
+        return {"prompts": []}
+    raise KeyError(method)
+
+
+_out_lock = threading.Lock()
+ACCOUNT_OVERRIDES: dict = {}
+
+
+def send(msg: dict):
+    with _out_lock:
+        sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+
+
+def process(msg: dict):
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method is None or mid is None:
+        return  # notification / response は無視
+    try:
+        send({"jsonrpc": "2.0", "id": mid, "result": handle(method, msg.get("params") or {})})
+    except KeyError:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+    except Exception as e:  # noqa: BLE001
+        log("error", method, e)
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
+
+
+def build_parser():
+    import argparse
+
+    ap = argparse.ArgumentParser(
+        description="AI Usage Dashboard: MCP サーバー (stdio) / CLI。引数なしで MCP サーバーとして動く。")
+    ap.add_argument("--print", dest="do_print", action="store_true", help="最新スナップショットを JSON で出力")
+    ap.add_argument("--check-auth", action="store_true", help="各サービスの認証状態とログイン手順を表示")
+    ap.add_argument(
+        "--email",
+        action="append",
+        metavar="PROVIDER=ADDRESS",
+        help="プロバイダ別の表示メールアドレスを上書き (chatgpt|claude|google)",
+    )
+    add_config_args(ap)
+    return ap
+
+
+def main(argv=None):
+    global ACCOUNT_OVERRIDES
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        configure(config_from_args(args))
+        ACCOUNT_OVERRIDES = parse_email_overrides(args.email)
+    except ValueError as e:
+        ap.error(str(e))
+    if args.check_auth:
+        d = snapshot(force=True)
+        print(format_auth_report(d))
+        sys.exit(0 if auth_status(d)["allOk"] else 1)
+    if args.do_print:
+        d = apply_account_policy(snapshot(force=True), account_overrides=ACCOUNT_OVERRIDES)
+        print(json.dumps(d, ensure_ascii=False, indent=2))
+        return
+    serve()
+
+
+def serve():
+    pool = ThreadPoolExecutor(max_workers=4)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for m in msg if isinstance(msg, list) else [msg]:
+            pool.submit(process, m)
+    pool.shutdown(wait=True)  # 標準入力が閉じても、処理中の応答は返し切る
+
+
+if __name__ == "__main__":
+    main()

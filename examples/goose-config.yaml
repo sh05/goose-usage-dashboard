@@ -1,0 +1,16 @@
+# ~/.config/goose/config.yaml の extensions に追加する例。<INSTALL_DIR> を置き換える。
+extensions:
+  usage-dashboard:
+    enabled: true
+    type: stdio
+    name: usage-dashboard
+    display_name: AI Usage Dashboard
+    cmd: /usr/bin/python3
+    args:
+      - -I
+      - <INSTALL_DIR>/server.py
+      # 設定は引数か環境変数で渡せる（README の「設定」）。例:
+      # - --providers
+      # - claude,chatgpt
+    envs: {}
+    timeout: 60

@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Apps 画面用 HTML を定期的に書き出す launchd の例。{{...}} を自分の値に置き換えて
+     ~/Library/LaunchAgents/{{LABEL}}.plist に保存し、launchctl bootstrap gui/$(id -u) <path> で読み込む。 -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{{LABEL}}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>{{INSTALL_DIR}}/build_app.py</string>
+    <!-- 必要なら設定を引数で渡す。例: <string>--providers</string><string>claude,chatgpt</string> -->
+  </array>
+  <key>StartInterval</key><integer>120</integer>
+  <key>RunAtLoad</key><true/>
+  <key>ProcessType</key><string>Background</string>
+  <key>StandardOutPath</key><string>{{LOG_FILE}}</string>
+  <key>StandardErrorPath</key><string>{{LOG_FILE}}</string>
+</dict>
+</plist>

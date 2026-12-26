@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Usage Dashboard</title>
+<style>
+  :root {
+    --bg: #07080d; --bg2: #0d1020;
+    --fg: #eef1ff; --muted: #8a90b2; --dim: #5a6085;
+    --glass: rgba(255,255,255,.045); --glass-2: rgba(255,255,255,.08);
+    --line: rgba(255,255,255,.09);
+    --ok: #34d399; --warn: #fbbf24; --bad: #fb7185;
+    --gpt-a: #10a37f; --gpt-b: #5eead4;
+    --cl-a: #d97757; --cl-b: #f5b38a;
+    --gg-a: #4f8cff; --gg-b: #c084fc;
+    --shadow: 0 20px 60px -20px rgba(0,0,0,.7);
+    --r: 22px;
+    color-scheme: dark;
+  }
+  [data-theme="light"] {
+    --bg: #f3f4fb; --bg2: #e7e9f7;
+    --fg: #141632; --muted: #5d6286; --dim: #9aa0c0;
+    --glass: rgba(255,255,255,.6); --glass-2: rgba(255,255,255,.85);
+    --line: rgba(20,22,50,.08);
+    --shadow: 0 20px 50px -25px rgba(40,50,120,.35);
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Display", "Hiragino Sans", "Noto Sans JP", sans-serif;
+    -webkit-font-smoothing: antialiased; }
+  body { padding: 16px 22px; overflow-x: hidden; position: relative; }
+  .num { font-family: "SF Pro Rounded", "SF Pro Display", ui-rounded, system-ui, sans-serif; font-variant-numeric: tabular-nums; }
+
+  /* ---------- aurora background ---------- */
+  .aurora { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none;
+    background: radial-gradient(1200px 600px at 50% -10%, var(--bg2), var(--bg)); }
+  .aurora i { position: absolute; width: 46vmax; height: 46vmax; border-radius: 50%; filter: blur(80px); opacity: .32; mix-blend-mode: screen; animation: drift 26s ease-in-out infinite alternate; }
+  [data-theme="light"] .aurora i { mix-blend-mode: multiply; opacity: .18; }
+  .aurora i:nth-child(1) { background: var(--gpt-a); left: -12vmax; top: -10vmax; }
+  .aurora i:nth-child(2) { background: var(--cl-a); right: -14vmax; top: 10vmax; animation-duration: 32s; animation-delay: -8s; }
+  .aurora i:nth-child(3) { background: var(--gg-a); left: 20vmax; bottom: -22vmax; animation-duration: 38s; animation-delay: -16s; }
+  .aurora i:nth-child(4) { background: var(--gg-b); right: 10vmax; bottom: -18vmax; width: 30vmax; height: 30vmax; animation-duration: 29s; }
+  @keyframes drift { 0% { transform: translate(0,0) scale(1); } 50% { transform: translate(6vmax,4vmax) scale(1.15); } 100% { transform: translate(-4vmax,7vmax) scale(.95); } }
+  .grain { position: fixed; inset: 0; z-index: 1; pointer-events: none; opacity: .06;
+    background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>"); }
+  .wrap { position: relative; z-index: 2; max-width: 1400px; margin: 0 auto; }
+
+  /* ---------- glass ---------- */
+  .glass { background: var(--glass); border: 1px solid var(--line); border-radius: var(--r);
+    backdrop-filter: blur(22px) saturate(160%); -webkit-backdrop-filter: blur(22px) saturate(160%); box-shadow: var(--shadow); }
+
+  /* ---------- header ---------- */
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 18px; margin-bottom: 12px; flex-wrap: wrap; }
+  .logo { width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; flex: none;
+    background: conic-gradient(from 200deg, var(--gpt-a), var(--cl-a), var(--gg-b), var(--gg-a), var(--gpt-a));
+    box-shadow: 0 0 24px -4px var(--gg-b); animation: spin 14s linear infinite; }
+  .logo::after { content: ""; width: 26px; height: 26px; border-radius: 8px; background: var(--bg); opacity: .85; }
+  @keyframes spin { to { filter: hue-rotate(360deg); } }
+  .title h1 { margin: 0; font-size: 18px; letter-spacing: .02em; font-weight: 700;
+    background: linear-gradient(90deg, var(--fg), var(--muted)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .title p { margin: 0; font-size: 12px; color: var(--muted); }
+  .spacer { flex: 1; }
+  .clock { text-align: right; line-height: 1.1; }
+  .clock b { font-size: 22px; font-weight: 600; letter-spacing: .02em; }
+  .clock small { display: block; color: var(--muted); font-size: 11px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--glass-2); border: 1px solid var(--line); white-space: nowrap; }
+  .pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c, var(--ok)); box-shadow: 0 0 0 0 var(--c, var(--ok)); animation: ping 2s infinite; }
+  @keyframes ping { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--c, var(--ok)) 70%, transparent); } 100% { box-shadow: 0 0 0 10px transparent; } }
+  button.btn { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 8px; padding: 8px 14px; border-radius: 12px; font-size: 13px; font-weight: 600;
+    background: linear-gradient(135deg, color-mix(in srgb, var(--gg-a) 85%, transparent), color-mix(in srgb, var(--gg-b) 85%, transparent));
+    color: #fff; box-shadow: 0 8px 24px -8px var(--gg-a); transition: transform .15s, filter .15s; }
+  button.btn:hover { transform: translateY(-1px); filter: brightness(1.1); }
+  button.btn:active { transform: translateY(0) scale(.98); }
+  button.btn[disabled] { opacity: .7; cursor: progress; }
+  button.btn svg { width: 15px; height: 15px; }
+  button.btn[disabled] svg { animation: rot 1s linear infinite; }
+  @keyframes rot { to { transform: rotate(360deg); } }
+  .switch { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
+  .switch input { display: none; }
+  .switch span { width: 34px; height: 20px; border-radius: 99px; background: var(--glass-2); border: 1px solid var(--line); position: relative; transition: background .2s; }
+  .switch span::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform .25s cubic-bezier(.5,1.6,.4,1), background .2s; }
+  .switch input:checked + span { background: color-mix(in srgb, var(--ok) 35%, transparent); }
+  .switch input:checked + span::after { transform: translateX(14px); background: var(--ok); }
+
+  /* ---------- KPI strip ---------- */
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 12px; }
+  .kpi { padding: 10px 18px; position: relative; overflow: hidden; }
+  .kpi .k { font-size: 11px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+  .kpi .v { font-size: 24px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .kpi .s { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi::before { content: ""; position: absolute; right: -30px; top: -30px; width: 110px; height: 110px; border-radius: 50%;
+    background: radial-gradient(circle, color-mix(in srgb, var(--kc, var(--gg-a)) 45%, transparent), transparent 70%); }
+
+  /* ---------- cards ---------- */
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: stretch; }
+  .card { padding: 16px 20px; display: flex; flex-direction: column; min-width: 0; position: relative; overflow: hidden; opacity: 0; transform: translateY(14px) scale(.985);
+    animation: rise .7s cubic-bezier(.2,.9,.25,1) forwards; animation-delay: calc(var(--i, 0) * 90ms); }
+  @keyframes rise { to { opacity: 1; transform: none; } }
+  .card::before { /* gradient border */
+    content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px; pointer-events: none;
+    background: linear-gradient(140deg, color-mix(in srgb, var(--a) 70%, transparent), transparent 40%, transparent 60%, color-mix(in srgb, var(--b) 55%, transparent));
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; }
+  .card::after { /* spotlight */
+    content: ""; position: absolute; inset: 0; pointer-events: none; opacity: 0; transition: opacity .3s;
+    background: radial-gradient(420px circle at var(--mx, 50%) var(--my, 0%), color-mix(in srgb, var(--a) 16%, transparent), transparent 60%); }
+  .card:hover::after { opacity: 1; }
+  .card.chatgpt { --a: var(--gpt-a); --b: var(--gpt-b); }
+  .card.claude  { --a: var(--cl-a);  --b: var(--cl-b); }
+  .card.google  { --a: var(--gg-a);  --b: var(--gg-b); }
+  .card .foot { margin-top: auto; }
+  .card .body { margin-bottom: 14px; }
+
+  .head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; }
+  .brand { width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center; flex: none;
+    background: linear-gradient(135deg, var(--a), var(--b)); box-shadow: 0 8px 22px -8px var(--a); color: #fff; }
+  .brand svg { width: 20px; height: 20px; }
+  .head .name { font-size: 16px; font-weight: 700; }
+  .head .acct { font-size: 11px; color: var(--muted); display: block; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { margin-left: auto; font-size: 11px; font-weight: 700; padding: 4px 10px; border-radius: 99px; letter-spacing: .04em;
+    color: var(--b); background: color-mix(in srgb, var(--a) 18%, transparent); border: 1px solid color-mix(in srgb, var(--a) 40%, transparent); }
+
+  .hero { display: flex; align-items: center; gap: 18px; }
+  .ring { position: relative; width: 112px; height: 112px; flex: none; }
+  .ring svg { width: 100%; height: 100%; transform: rotate(-90deg); overflow: visible; }
+  .ring .track { stroke: var(--line); }
+  .ring .prog { transition: stroke-dashoffset 1.4s cubic-bezier(.2,.9,.2,1); filter: drop-shadow(0 0 6px var(--glow)); }
+  .ring .ticks line { stroke: var(--dim); stroke-width: 1; opacity: .45; }
+  .ring .center { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; }
+  .ring .center b { font-size: 30px; font-weight: 700; letter-spacing: -.03em; display: block; line-height: 1; }
+  .ring .center b sup { font-size: 15px; font-weight: 600; color: var(--muted); margin-left: 1px; }
+  .ring .center small { font-size: 11px; color: var(--muted); letter-spacing: .1em; }
+  .info { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .info .k { font-size: 11px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+  .countdown { font-size: 26px; font-variant-numeric: tabular-nums; font-weight: 700; letter-spacing: -.01em; line-height: 1.15; }
+  .countdown.idle { background: linear-gradient(90deg, var(--a), var(--b)); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .at { font-size: 12px; color: var(--muted); }
+  .elapsed { margin-top: 10px; height: 4px; border-radius: 9px; background: var(--line); overflow: hidden; width: 100%; min-width: 140px; }
+  .elapsed i { display: block; height: 100%; background: linear-gradient(90deg, var(--a), var(--b)); border-radius: inherit; transition: width 1s linear; }
+
+  .bars { margin-top: 14px; display: grid; gap: 8px; }
+  .bars h3 { margin: 0; font-size: 11px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 1fr auto; gap: 6px 10px; align-items: baseline; }
+  .row .lbl { font-size: 13px; font-weight: 600; }
+  .row .val { font-size: 13px; font-weight: 700; }
+  .bar { grid-column: 1 / -1; height: 8px; border-radius: 99px; background: var(--line); overflow: hidden; position: relative; }
+  .bar i { position: absolute; inset: 0 auto 0 0; width: 0; border-radius: inherit; transition: width 1.3s cubic-bezier(.2,.9,.2,1);
+    background: linear-gradient(90deg, var(--a), var(--c, var(--b))); box-shadow: 0 0 14px -2px var(--c, var(--a)); }
+  .bar i::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 20%, rgba(255,255,255,.45) 50%, transparent 80%);
+    transform: translateX(-100%); animation: shimmer 2.8s ease-in-out infinite; }
+  @keyframes shimmer { 60%, 100% { transform: translateX(100%); } }
+  .row .sub { grid-column: 1 / -1; font-size: 11px; color: var(--muted); }
+
+  .spark { margin-top: 14px; height: 40px; position: relative; }
+  .spark svg { width: 100%; height: 100%; overflow: visible; }
+  .spark .lbl { position: absolute; left: 0; top: -2px; font-size: 10px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+
+  .foot { display: flex; justify-content: space-between; margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 11px; color: var(--muted); }
+  .msg { padding: 10px 12px; border-radius: 12px; font-size: 12px; margin-bottom: 12px; background: color-mix(in srgb, var(--bad) 14%, transparent); border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent); }
+  .msg.limit { background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
+  .msg .hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed color-mix(in srgb, var(--bad) 35%, transparent); color: var(--fg); opacity: .9; line-height: 1.45; }
+  .msg .cmd { display: inline-block; margin-top: 5px; padding: 2px 7px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: color-mix(in srgb, var(--card) 80%, #000 10%); border: 1px solid var(--line); user-select: all; }
+  .stale { font-size: 11px; color: var(--warn); margin-bottom: 10px; }
+
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .stat { padding: 8px 10px; border-radius: 12px; background: var(--glass); border: 1px solid var(--line); min-width: 0; }
+  .stat .k { display: block; font-size: 10px; color: var(--muted); letter-spacing: .06em; white-space: nowrap; }
+  .stat b { display: block; font-size: 15px; font-weight: 700; margin-top: 1px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .stat b small { font-size: 11px; color: var(--muted); font-weight: 600; margin-left: 1px; }
+  /* google: 共有枠ごとのグループ */
+  .chips { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .chip { font-size: 10.5px; padding: 2px 7px; border-radius: 99px; color: var(--muted); background: var(--glass); border: 1px solid var(--line); white-space: nowrap; }
+
+  /* timeline */
+  .timeline { margin-top: 12px; padding: 12px 20px 10px; }
+  .timeline h2 { margin: 0 0 4px; font-size: 13px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+  .timeline h2 span { font-size: 11px; color: var(--muted); font-weight: 500; }
+  .tl { position: relative; height: 64px; margin-top: 4px; }
+  .tl .axis { position: absolute; left: 0; right: 0; top: 34px; height: 2px; background: linear-gradient(90deg, var(--line), color-mix(in srgb, var(--gg-a) 40%, var(--line)), var(--line)); border-radius: 2px; }
+  .tl .tick { position: absolute; top: 46px; font-size: 10px; color: var(--dim); transform: translateX(-50%); }
+  .tl .tick::before { content: ""; position: absolute; left: 50%; top: -10px; width: 1px; height: 6px; background: var(--dim); }
+  .tl .now { position: absolute; top: 18px; width: 2px; height: 34px; background: var(--fg); border-radius: 2px; left: 0; box-shadow: 0 0 10px var(--fg); }
+  .tl .now::after { content: "NOW"; position: absolute; top: -16px; left: 50%; transform: translateX(-50%); font-size: 9px; font-weight: 700; letter-spacing: .1em; color: var(--fg); }
+  .tl .ev { position: absolute; top: 27px; transform: translateX(-50%); }
+  .tl .ev i { display: block; width: 16px; height: 16px; border-radius: 50%; background: linear-gradient(135deg, var(--a), var(--b)); border: 3px solid var(--bg); box-shadow: 0 0 0 1px var(--a), 0 0 14px var(--a); }
+  .tl .ev span { position: absolute; bottom: 22px; left: 50%; transform: translateX(-50%); font-size: 11px; font-weight: 600; white-space: nowrap; padding: 3px 8px; border-radius: 8px;
+    background: var(--glass-2); border: 1px solid var(--line); }
+  .tl .ev.lo span { bottom: auto; top: 22px; }
+  .tl .ev.chatgpt { --a: var(--gpt-a); --b: var(--gpt-b); }
+  .tl .ev.claude  { --a: var(--cl-a);  --b: var(--cl-b); }
+  .tl .ev.google  { --a: var(--gg-a);  --b: var(--gg-b); }
+
+  .empty { grid-column: 1 / -1; text-align: center; padding: 60px 20px; color: var(--muted); }
+  .skeleton { height: 300px; border-radius: var(--r); background: linear-gradient(100deg, var(--glass) 30%, var(--glass-2) 50%, var(--glass) 70%); background-size: 300% 100%; animation: sk 1.4s linear infinite; border: 1px solid var(--line); }
+  @keyframes sk { to { background-position: -300% 0; } }
+
+  .toast { position: fixed; bottom: 18px; left: 50%; transform: translate(-50%, 30px); opacity: 0; z-index: 9; padding: 10px 16px; font-size: 12px; font-weight: 600; transition: all .35s cubic-bezier(.2,.9,.25,1); }
+  .toast.show { transform: translate(-50%, 0); opacity: 1; }
+
+  @media (max-width: 980px) { .grid { grid-template-columns: 1fr; } }
+  @media (max-width: 860px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } .card { opacity: 1; transform: none; } }
+</style>
+</head>
+<body>
+<div class="aurora"><i></i><i></i><i></i><i></i></div>
+<div class="grain"></div>
+
+<div class="wrap">
+  <header class="glass">
+    <div class="logo"></div>
+    <div class="title">
+      <h1>AI Usage Dashboard</h1>
+      <p id="meta">読み込み中…</p>
+    </div>
+    <span class="pill" id="status"><span class="dot"></span><span>接続中</span></span>
+    <div class="spacer"></div>
+    <label class="switch" title="5分ごとに自動で再取得"><input type="checkbox" id="auto" checked><span></span>自動更新</label>
+    <button class="btn" id="refresh" title="今すぐ再取得">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      更新
+    </button>
+    <div class="clock"><b class="num" id="clock">--:--:--</b><small id="date"></small></div>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+  <main class="grid" id="grid">
+    <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+  </main>
+  <section class="timeline glass" id="timeline" hidden></section>
+</div>
+<div class="toast glass" id="toast"></div>
+
+<script>
+(() => {
+  const $ = (s) => document.querySelector(s);
+  const AUTO_REFRESH_MS = 5 * 60 * 1000;
+  let data = null;
+  let fetching = false;
+  let lastFetch = 0;
+  let firstRender = true;
+
+  // ------------------------------------------------------------ MCP Apps bridge (postMessage JSON-RPC)
+  let nextId = 1;
+  const pending = new Map();
+  const target = window.parent !== window ? window.parent : null;
+
+  function post(msg) { target && target.postMessage({ jsonrpc: "2.0", ...msg }, "*"); }
+  function request(method, params, timeoutMs = 60000) {
+    return new Promise((resolve, reject) => {
+      if (!target) return reject(new Error("goose の外で開かれています"));
+      const id = nextId++;
+      const t = setTimeout(() => { pending.delete(id); reject(new Error(`${method} timeout`)); }, timeoutMs);
+      pending.set(id, { resolve: (v) => { clearTimeout(t); resolve(v); }, reject: (e) => { clearTimeout(t); reject(e); } });
+      post({ id, method, params });
+    });
+  }
+  function notify(method, params) { post({ method, params }); }
+
+  window.addEventListener("message", (ev) => {
+    const m = ev.data;
+    if (!m || m.jsonrpc !== "2.0") return;
+    if (m.id != null && !m.method && pending.has(m.id)) {
+      const p = pending.get(m.id); pending.delete(m.id);
+      m.error ? p.reject(new Error(m.error.message || "error")) : p.resolve(m.result);
+      return;
+    }
+    switch (m.method) {
+      case "ui/notifications/tool-result":
+        if (m.params && m.params.structuredContent) setData(m.params.structuredContent);
+        break;
+      case "ui/notifications/host-context-changed":
+        applyHostContext(m.params);
+        break;
+      case "ui/resource-teardown":
+        post({ id: m.id, result: {} });
+        break;
+      default:
+        if (m.id != null && m.method) post({ id: m.id, error: { code: -32601, message: "Method not found" } });
+    }
+  });
+
+  function applyHostContext(ctx) {
+    if (!ctx) return;
+    if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
+  }
+  function reportSize() {
+    notify("ui/notifications/size-changed", { width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight });
+  }
+
+  // ------------------------------------------------------------ history (sparkline)
+  const HKEY = "goose-usage-dashboard:history";
+  let history = {};
+  try { history = JSON.parse(localStorage.getItem(HKEY) || "{}"); } catch { history = {}; }
+  function record(d) {
+    const t = Date.now();
+    for (const p of d.providers || []) {
+      if (p.status !== "ok") continue;
+      const w = (p.windows || []).find((x) => x.primary);
+      if (!w || w.usedPercent == null) continue;
+      const h = (history[p.id] ||= []);
+      const last = h[h.length - 1];
+      if (last && t - last[0] < 20000) last[1] = w.usedPercent; else h.push([t, w.usedPercent]);
+      while (h.length && t - h[0][0] > 12 * 3600 * 1000) h.shift();
+      if (h.length > 300) h.splice(0, h.length - 300);
+    }
+    try { localStorage.setItem(HKEY, JSON.stringify(history)); } catch { /* sandbox */ }
+  }
+
+  // ------------------------------------------------------------ data
+  // Apps 画面から開いた場合、get_ai_usage は呼べない（apps 拡張に送られる）ため、
+  // build_app.py が自分の HTML に埋め込んだスナップショットを resources/read で読み直す。
+  const APP_URI = "ui://apps/ai-usage-dashboard";
+  let toolUnavailable = false;
+  function parseSnapshot(html) {
+    const m = /<script type="application\/json" id="usage-snapshot">([\s\S]*?)<\/script>/.exec(html || "");
+    return m ? JSON.parse(m[1]) : null;
+  }
+  async function loadSnapshot() {
+    if (!target) {
+      const d = parseSnapshot(document.documentElement.outerHTML);
+      if (d) return d;
+    }
+    const res = await request("resources/read", { uri: APP_URI });
+    const text = res && res.contents && res.contents[0] && res.contents[0].text;
+    const d = parseSnapshot(text);
+    if (!d) throw new Error("スナップショットがありません（build_app.py を実行してください）");
+    return d;
+  }
+  async function loadViaTool(force) {
+    const res = await request("tools/call", { name: "get_ai_usage", arguments: { force: !!force } });
+    let d = res && res.structuredContent;
+    if (!d && res && res.content) {
+      const t = res.content.find((c) => c.type === "text");
+      try { d = JSON.parse(t.text); } catch { /* summary text */ }
+    }
+    if (!d) throw new Error(res && res.isError ? (res.content?.[0]?.text || "ツールエラー") : "データがありません");
+    return d;
+  }
+  const isHttpStandalone = !target && /^https?:$/.test(location.protocol);
+  async function loadViaHttp(force) {
+    const url = force ? "usage.json?force=1" : "usage.json";
+    const r = await fetch(url, { cache: "no-store" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  }
+  async function load(force) {
+    if (fetching) return;
+    fetching = true; $("#refresh").disabled = true;
+    setStatus("取得中", "var(--gg-a)");
+    try {
+      let d;
+      if (isHttpStandalone) {
+        d = await loadViaHttp(force);
+      } else {
+        if (!toolUnavailable) {
+          try { d = await loadViaTool(force); }
+          catch (e) { toolUnavailable = true; console.warn("get_ai_usage unavailable, using snapshot", e); }
+        }
+        if (!d) d = await loadSnapshot();
+      }
+      setData(d);
+      if (force) toast("✓ 最新の使用量を取得しました");
+    } catch (e) {
+      setStatus("取得失敗", "var(--bad)");
+      $("#meta").textContent = "取得失敗: " + e.message;
+      if (!data) $("#grid").innerHTML = `<div class="empty glass">データを取得できませんでした。<br>${esc(e.message)}</div>`;
+    } finally {
+      fetching = false; $("#refresh").disabled = false; lastFetch = Date.now();
+    }
+  }
+  function setData(d) { data = d; record(d); render(); }
+
+  // ------------------------------------------------------------ helpers
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const level = (p) => p == null ? "var(--muted)" : p >= 80 ? "var(--bad)" : p >= 50 ? "var(--warn)" : "var(--ok)";
+  const pct = (p) => p == null ? "—" : `${Math.round(p)}%`;
+  function fmtLeft(iso) {
+    if (!iso) return "—";
+    let s = Math.max(0, Math.floor((new Date(iso) - Date.now()) / 1000));
+    const d = Math.floor(s / 86400); s %= 86400;
+    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    if (d > 0) return `${d}日 ${h}時間 ${m}分`;
+    return `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  }
+  function fmtAt(iso) {
+    if (!iso) return "";
+    const t = new Date(iso), now = new Date();
+    const sameDay = t.toDateString() === now.toDateString();
+    const opts = sameDay ? { hour: "2-digit", minute: "2-digit" } : { month: "numeric", day: "numeric", weekday: "short", hour: "2-digit", minute: "2-digit" };
+    return (sameDay ? "今日 " : "") + t.toLocaleString("ja-JP", opts);
+  }
+  const fmtAgo = (iso) => {
+    if (!iso) return "";
+    const s = Math.round((Date.now() - new Date(iso)) / 1000);
+    return s < 60 ? `${Math.max(0, s)}秒前` : s < 3600 ? `${Math.round(s / 60)}分前` : `${Math.round(s / 3600)}時間前`;
+  };
+  // Google の 5h 枠は「最初の使用から 5h」。未使用時はリセット時刻 ≒ 現在+5h
+  const isIdle = (w) => w.usedPercent === 0 && w.windowSeconds === 18000 && (!w.resetsAt || (new Date(w.resetsAt) - Date.now()) > 4.9 * 3600 * 1000);
+  const elapsedPct = (w) => {
+    if (!w || !w.resetsAt || !w.windowSeconds) return 0;
+    const left = (new Date(w.resetsAt) - Date.now()) / 1000;
+    return Math.min(100, Math.max(0, 100 - (left / w.windowSeconds) * 100));
+  };
+
+  const ICONS = {
+    chatgpt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.8 19.8 7.3v9.4L12 21.2 4.2 16.7V7.3z"/><path d="M12 7.5 16 9.8v4.4L12 16.5 8 14.2V9.8z" fill="currentColor" opacity=".35"/></svg>`,
+    claude: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l1.6 6.2L19.8 6l-4.3 4.8L22 12l-6.5 1.2 4.3 4.8-6.2-2.2L12 22l-1.6-6.2L4.2 18l4.3-4.8L2 12l6.5-1.2L4.2 6l6.2 2.2z"/></svg>`,
+    google: `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2c.6 5.3 4.7 9.4 10 10-5.3.6-9.4 4.7-10 10-.6-5.3-4.7-9.4-10-10 5.3-.6 9.4-4.7 10-10z"/></svg>`,
+  };
+
+  let uid = 0;
+  function ringSVG(p, size = 150, stroke = 12, id) {
+    const r = (size - stroke) / 2 - 4, c = 2 * Math.PI * r, cx = size / 2;
+    const off = c * (1 - (p ?? 0) / 100);
+    const g = id || `g${uid++}`;
+    const ticks = Array.from({ length: 60 }, (_, i) => {
+      const a = (i / 60) * 2 * Math.PI, r1 = r + stroke / 2 + 3, r2 = r1 + (i % 5 ? 2 : 5);
+      return `<line x1="${cx + r1 * Math.cos(a)}" y1="${cx + r1 * Math.sin(a)}" x2="${cx + r2 * Math.cos(a)}" y2="${cx + r2 * Math.sin(a)}"/>`;
+    }).join("");
+    return `<svg viewBox="0 0 ${size} ${size}">
+      <defs><linearGradient id="${g}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="var(--a)"/><stop offset="1" stop-color="${p >= 50 ? level(p) : "var(--b)"}"/></linearGradient></defs>
+      <g class="ticks">${ticks}</g>
+      <circle class="track" cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke-width="${stroke}"/>
+      <circle class="prog" cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="url(#${g})" stroke-width="${stroke}" stroke-linecap="round"
+        stroke-dasharray="${c}" stroke-dashoffset="${firstRender ? c : off}" data-off="${off}" style="--glow:var(--a)"/>
+    </svg>`;
+  }
+  function miniRing(p) {
+    const r = 13, c = 2 * Math.PI * r;
+    return `<svg viewBox="0 0 34 34"><circle cx="17" cy="17" r="${r}" fill="none" stroke="var(--line)" stroke-width="4"/>
+      <circle class="prog" cx="17" cy="17" r="${r}" fill="none" stroke="${p ? level(p) : "var(--a)"}" stroke-width="4" stroke-linecap="round"
+        stroke-dasharray="${c}" stroke-dashoffset="${firstRender ? c : c * (1 - (p || 0) / 100)}" data-off="${c * (1 - (p || 0) / 100)}" style="transition:stroke-dashoffset 1.2s cubic-bezier(.2,.9,.2,1)"/></svg>`;
+  }
+
+  function hero(w, label) {
+    const p = w ? w.usedPercent : null;
+    const idle = w && isIdle(w);
+    return `<div class="hero">
+      <div class="ring">${ringSVG(p)}<div class="center"><div><b class="num" data-count="${p ?? ""}">${p == null ? "—" : 0}<sup>%</sup></b><small>使用中</small></div></div></div>
+      <div class="info">
+        <span class="k">${esc(label || "5時間ウィンドウ")}</span>
+        ${w ? (idle
+          ? `<span class="countdown idle">未使用</span><span class="at">使い始めてから5時間でリセット</span>`
+          : `<span class="countdown num" data-left="${esc(w.resetsAt)}">${fmtLeft(w.resetsAt)}</span>
+             <span class="at">${fmtAt(w.resetsAt)} にリセット</span>
+             <div class="elapsed" title="ウィンドウ経過時間"><i data-elapsed='${esc(JSON.stringify({ r: w.resetsAt, s: w.windowSeconds }))}' style="width:${elapsedPct(w)}%"></i></div>`)
+          : `<span class="at">5時間枠の情報なし</span>`}
+      </div></div>`;
+  }
+
+  // 5時間枠の開始時刻・経過・リセット時点の予測使用率
+  function stats(w) {
+    if (!w || isIdle(w) || !w.resetsAt || !w.windowSeconds || w.usedPercent == null) return "";
+    const reset = new Date(w.resetsAt).getTime(), start = reset - w.windowSeconds * 1000;
+    const el = Math.max(0, Math.min(1, (Date.now() - start) / (w.windowSeconds * 1000)));
+    const hm = (ms) => { const m = Math.max(0, Math.round(ms / 60000)); return `${Math.floor(m / 60)}<small>h</small> ${String(m % 60).padStart(2, "0")}<small>m</small>`; };
+    const proj = el > 0.05 ? Math.min(999, w.usedPercent / el) : null;
+    const pc = proj == null ? "var(--muted)" : level(Math.min(100, proj));
+    return `<div class="stats">
+      <div class="stat"><span class="k">開始</span><b class="num">${new Date(start).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}</b></div>
+      <div class="stat"><span class="k">経過</span><b class="num">${hm(Date.now() - start)}</b></div>
+      <div class="stat" title="今のペースで使い続けた場合のリセット時点の使用率"><span class="k">このペースだと</span><b class="num" style="color:${pc}">${proj == null ? "—" : Math.round(proj) + "<small>%</small>"}</b></div>
+    </div>`;
+  }
+
+  function bar(w) {
+    const p = w.usedPercent;
+    const sub = isIdle(w) ? "未使用" : w.resetsAt ? `リセットまで <span class="num" data-left="${esc(w.resetsAt)}">${fmtLeft(w.resetsAt)}</span> · ${fmtAt(w.resetsAt)}` : "";
+    return `<div class="row">
+      <span class="lbl">${esc(w.label)}</span><span class="val num" style="color:${level(p)}">${pct(p)}</span>
+      <div class="bar"><i data-w="${Math.max(p ?? 0, p ? 2 : 0)}" style="width:${firstRender ? 0 : Math.max(p ?? 0, p ? 2 : 0)}%;${p >= 50 ? `--c:${level(p)}` : ""}"></i></div>
+      <span class="sub">${sub}</span></div>`;
+  }
+
+  function spark(id) {
+    const h = history[id] || [];
+    if (h.length < 2) return "";
+    const t0 = h[0][0], t1 = Math.max(h[h.length - 1][0], t0 + 1);
+    const pts = h.map(([t, v]) => [((t - t0) / (t1 - t0)) * 300, 44 - (v / 100) * 32]);
+    const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
+    const g = `s${uid++}`;
+    const last = pts[pts.length - 1];
+    return `<div class="spark"><span class="lbl">推移（12時間）</span><svg viewBox="0 0 300 46" preserveAspectRatio="none">
+      <defs><linearGradient id="${g}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--a)" stop-opacity=".45"/><stop offset="1" stop-color="var(--a)" stop-opacity="0"/></linearGradient></defs>
+      <path d="${line}L300,46L0,46Z" fill="url(#${g})"/>
+      <path d="${line}" fill="none" stroke="var(--b)" stroke-width="2" vector-effect="non-scaling-stroke"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="3.5" fill="var(--b)"/></svg></div>`;
+  }
+
+  function head(p, src) {
+    return `<div class="head"><div class="brand">${ICONS[p.id] || ICONS.google}</div>
+      <div><span class="name">${esc(p.name)}</span><span class="acct">${esc(src.account || p.source || "")}</span></div>
+      ${src.plan ? `<span class="badge">${esc(src.plan)}</span>` : ""}</div>`;
+  }
+  function notices(p, src) {
+    let s = "";
+    if (p.status !== "ok") {
+      let detail = esc(p.error || p.status);
+      if (p.hint || p.loginCommand) {
+        detail += `<div class="hint">${p.hint ? esc(p.hint) : ""}${p.loginCommand ? `<div><code class="cmd">${esc(p.loginCommand)}</code></div>` : ""}</div>`;
+      }
+      s += `<div class="msg">${detail}</div>`;
+      if (p.stale) s += `<div class="stale">⏳ 以下は ${fmtAgo(p.stale.fetchedAt)} 取得の古いデータです</div>`;
+    }
+    if (src.limitReached) s += `<div class="msg limit">⚠ 上限に到達しています</div>`;
+    return s;
+  }
+  const foot = (p) => `<div class="foot"><span>${esc(p.source || "")}</span><span>${p.status === "ok" ? "取得 " + fmtAgo(p.fetchedAt) : ""}</span></div>`;
+
+  function card(p, i) {
+    const src = p.status === "ok" ? p : (p.stale ? { ...p, ...p.stale } : p);
+    const wins = src.windows || [];
+    const prim = wins.filter((w) => w.primary);
+    const rest = wins.filter((w) => !w.primary);
+
+    if (src.perModel) {
+      // 同じ使用率・同じリセット時刻のモデルは同じ枠を共有しているので 1 行にまとめる
+      const groupOf = (ws) => {
+        const m = new Map();
+        for (const w of ws) {
+          const k = `${(w.usedPercent ?? -1).toFixed(2)}|${w.resetsAt || ""}`;
+          if (!m.has(k)) m.set(k, { ...w, models: [] });
+          m.get(k).models.push(w.label);
+        }
+        return [...m.values()].sort((a, b) => (b.usedPercent ?? 0) - (a.usedPercent ?? 0));
+      };
+      const famName = (g) => {
+        const fams = [...new Set(g.models.map((l) => /^(gemini|orchestrator)/i.test(l) ? "Gemini" : /^claude/i.test(l) ? "Claude" : /^gpt/i.test(l) ? "GPT" : l))];
+        return fams.join(" / ") + " 系";
+      };
+      const chipsOf = (g) => {
+        const base = [...new Set(g.models.map((m) => /^orchestrator/i.test(m) ? "Orchestrator" : m.replace(/\s*\([^)]*\)\s*$/, "").replace(/^Gemini\s+/i, "")))];
+        return `<div class="chips" title="${esc(g.models.join(", "))}">${base.map((m) => `<span class="chip">${esc(m)}</span>`).join("")}</div>`;
+      };
+      const gbar = (g) => {
+        const w = { ...g, label: `${famName(g)}（${g.models.length}モデル）` };
+        return bar(w).replace(/<\/div>$/, chipsOf(g) + "</div>");
+      };
+      const pg = groupOf(prim), rg = groupOf(rest);
+      const top = pg[0];
+      return `<section class="card glass ${esc(p.id)}" style="--i:${i}">
+        ${head(p, src)}${notices(p, src)}
+        <div class="body">${hero(top, top ? `5時間ウィンドウ · ${famName(top)}` : "5時間ウィンドウ")}${stats(top)}
+        ${pg.length > 1 ? `<div class="bars"><h3>5時間枠</h3>${pg.map(gbar).join("")}</div>`
+          : pg.length ? `<div class="bars"><h3>5時間枠の対象（${pg[0].models.length}モデル）</h3>${chipsOf(pg[0])}</div>` : ""}
+        ${rg.length ? `<div class="bars"><h3>長期枠</h3>${rg.map(gbar).join("")}</div>` : ""}
+        ${spark(p.id)}</div>
+        ${foot(p)}</section>`;
+    }
+    return `<section class="card glass ${esc(p.id)}" style="--i:${i}">
+      ${head(p, src)}${notices(p, src)}
+      <div class="body">${wins.length ? hero(prim[0], prim.length > 1 ? prim[0].label : undefined) + stats(prim[0]) : (p.status === "ok" ? `<div class="msg">使用量データがありません</div>` : "")}
+      ${prim.length > 1 ? `<div class="bars"><h3>5時間枠</h3>${prim.map(bar).join("")}</div>` : ""}
+      ${rest.length ? `<div class="bars"><h3>長期枠</h3>${rest.map(bar).join("")}</div>` : ""}
+      ${spark(p.id)}</div>
+      ${foot(p)}</section>`;
+  }
+
+  function kpis() {
+    const ps = data.providers || [];
+    const all = ps.flatMap((p) => ((p.status === "ok" ? p : p.stale) || {}).windows?.map((w) => ({ ...w, pid: p.id, pname: p.name })) || []);
+    const max = all.reduce((m, w) => (w.usedPercent ?? -1) > (m?.usedPercent ?? -1) ? w : m, null);
+    const upcoming = all.filter((w) => w.primary && w.resetsAt && !isIdle(w) && new Date(w.resetsAt) > Date.now())
+      .sort((a, b) => new Date(a.resetsAt) - new Date(b.resetsAt))[0];
+    const okN = ps.filter((p) => p.status === "ok").length;
+    const limitN = ps.filter((p) => p.limitReached).length;
+    const avg = ps.map((p) => all.filter((w) => w.pid === p.id && w.primary && w.usedPercent != null)
+      .reduce((m, w) => (!m || w.usedPercent > m.usedPercent ? w : m), null)).filter(Boolean);
+    const avgV = avg.length ? avg.reduce((s, w) => s + w.usedPercent, 0) / avg.length : 0;
+    $("#kpis").innerHTML = `
+      <div class="kpi glass" style="--kc:${level(max?.usedPercent)}"><div class="k">最大使用率</div>
+        <div class="v num" style="color:${level(max?.usedPercent)}">${pct(max?.usedPercent)}</div><div class="s">${esc(max ? `${max.pname} · ${max.label}` : "—")}</div></div>
+      <div class="kpi glass" style="--kc:var(--gg-a)"><div class="k">次のリセット</div>
+        <div class="v num" ${upcoming ? `data-left="${esc(upcoming.resetsAt)}"` : ""}>${upcoming ? fmtLeft(upcoming.resetsAt) : "—"}</div><div class="s">${esc(upcoming ? `${upcoming.pname} · ${fmtAt(upcoming.resetsAt)}` : "稼働中の5時間枠なし")}</div></div>
+      <div class="kpi glass" style="--kc:var(--cl-a)"><div class="k">5時間枠 平均</div>
+        <div class="v num">${avgV.toFixed(1)}<span style="font-size:15px;color:var(--muted)">%</span></div><div class="s">${avg.length} サービスの5時間枠</div></div>
+      <div class="kpi glass" style="--kc:${limitN ? "var(--bad)" : "var(--ok)"}"><div class="k">ステータス</div>
+        <div class="v num">${okN}<span style="font-size:15px;color:var(--muted)">/${ps.length}</span></div><div class="s">${limitN ? `⚠ ${limitN} 件が上限到達` : "すべて上限内 ✓"}</div></div>`;
+    const lvl = limitN ? ["上限到達あり", "var(--bad)"] : okN < ps.length ? ["一部取得失敗", "var(--warn)"] : (max?.usedPercent ?? 0) >= 80 ? ["残りわずか", "var(--warn)"] : ["すべて正常", "var(--ok)"];
+    setStatus(...lvl);
+  }
+
+  function timeline() {
+    const ps = data.providers || [];
+    const H = 24 * 3600 * 1000, now = Date.now();
+    const evs = [];
+    for (const p of ps) {
+      const src = (p.status === "ok" ? p : p.stale) || {};
+      const seen = new Set();
+      for (const w of src.windows || []) {
+        if (!w.resetsAt || isIdle(w)) continue;
+        const t = new Date(w.resetsAt).getTime();
+        if (t < now || t > now + H) continue;
+        const key = Math.round(t / 60000);
+        if (seen.has(key)) continue; seen.add(key);
+        evs.push({ t, pid: p.id, name: p.name, label: src.perModel ? "5時間枠" : w.label });
+      }
+    }
+    const el = $("#timeline");
+    el.hidden = false;
+    evs.sort((a, b) => a.t - b.t);
+    const ticks = [0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => {
+      const d = new Date(now + h * 3600 * 1000);
+      return `<span class="tick num" style="left:${(h / 24) * 100}%">${h === 0 ? "" : d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}</span>`;
+    }).join("");
+    el.innerHTML = `<h2>⏱ リセットタイムライン <span>今から24時間以内</span></h2>
+      <div class="tl"><div class="axis"></div>${ticks}<div class="now"></div>
+      ${evs.map((e, i) => `<div class="ev ${esc(e.pid)} ${i % 2 ? "lo" : ""}" style="left:${Math.min(98, Math.max(2, ((e.t - now) / H) * 100))}%" title="${esc(e.name)} ${esc(e.label)} — ${fmtAt(new Date(e.t).toISOString())}">
+        <span>${esc(e.name)} · ${new Date(e.t).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}</span><i></i></div>`).join("")}
+      ${evs.length ? "" : `<div style="position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:12px">24時間以内のリセット予定はありません</div>`}</div>`;
+  }
+
+  function animateIn() {
+    // rAF は非表示/バックグラウンドの iframe で止まることがあるため、表示の正しさはタイマーで保証する
+    setTimeout(() => {
+      document.querySelectorAll(".prog[data-off]").forEach((c) => c.setAttribute("stroke-dashoffset", c.dataset.off));
+      document.querySelectorAll(".bar i[data-w]").forEach((b) => { b.style.width = b.dataset.w + "%"; });
+      document.querySelectorAll("[data-count]").forEach((el) => {
+        const to = parseFloat(el.dataset.count);
+        if (isNaN(to)) return;
+        const t0 = Date.now(), dur = 1300;
+        const iv = setInterval(() => {
+          const k = Math.min(1, (Date.now() - t0) / dur), e = 1 - Math.pow(1 - k, 4);
+          el.innerHTML = `${Math.round(to * e)}<sup>%</sup>`;
+          if (k >= 1) clearInterval(iv);
+        }, 16);
+      });
+    }, 40);
+  }
+
+  function render() {
+    if (!data) return;
+    $("#grid").innerHTML = (data.providers || []).map(card).join("");
+    kpis();
+    timeline();
+    $("#meta").textContent = `最終更新 ${new Date(data.generatedAt).toLocaleTimeString("ja-JP")} · ${(data.providers || []).length} サービスを監視中`;
+    animateIn();
+    firstRender = false;
+    requestAnimationFrame(reportSize);
+    setTimeout(reportSize, 900);
+  }
+
+  function setStatus(text, c) {
+    const s = $("#status");
+    s.style.setProperty("--c", c);
+    s.lastElementChild.textContent = text;
+  }
+  let toastT;
+  function toast(msg) {
+    const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove("show"), 2200);
+  }
+
+  // spotlight follows cursor
+  document.addEventListener("pointermove", (e) => {
+    const c = e.target.closest && e.target.closest(".card");
+    if (!c) return;
+    const r = c.getBoundingClientRect();
+    c.style.setProperty("--mx", `${e.clientX - r.left}px`);
+    c.style.setProperty("--my", `${e.clientY - r.top}px`);
+  });
+
+  // 1 秒ごと: 時計・カウントダウン・経過バー
+  function tick() {
+    const n = new Date();
+    $("#clock").textContent = n.toLocaleTimeString("ja-JP", { hour12: false });
+    $("#date").textContent = n.toLocaleDateString("ja-JP", { month: "long", day: "numeric", weekday: "short" });
+    document.querySelectorAll("[data-left]").forEach((el) => { el.textContent = fmtLeft(el.dataset.left); });
+    document.querySelectorAll("[data-elapsed]").forEach((el) => {
+      try { const o = JSON.parse(el.dataset.elapsed); el.style.width = elapsedPct({ resetsAt: o.r, windowSeconds: o.s }) + "%"; } catch {}
+    });
+    if (data && !fetching && Date.now() - lastFetch > 30000) {
+      const passed = data.providers.some((p) => (p.windows || []).some((w) => w.primary && w.resetsAt && !isIdle(w) && new Date(w.resetsAt) < Date.now()));
+      if (passed) load(true);
+    }
+  }
+  tick(); setInterval(tick, 1000);
+  setInterval(() => { if (!isHttpStandalone && $("#auto").checked && !document.hidden) load(true); }, AUTO_REFRESH_MS);
+  // スナップショット / HTTP 配信利用時は常駐 exporter の定期更新を 1 分ごとに読み直す
+  setInterval(() => { if ((toolUnavailable || isHttpStandalone) && $("#auto").checked && !document.hidden) load(false); }, 60 * 1000);
+  setInterval(() => { if (data) timeline(); }, 60000);
+  $("#refresh").addEventListener("click", () => load(true));
+  document.addEventListener("keydown", (e) => { if ((e.key === "r" || e.key === "R") && !e.metaKey && !e.ctrlKey) load(true); });
+
+  // ------------------------------------------------------------ init
+  if (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches) document.documentElement.dataset.theme = "light";
+  (async () => {
+    if (target) {
+      try {
+        const init = await request("ui/initialize", {
+          protocolVersion: "2025-11-21",
+          appInfo: { name: "usage-dashboard", version: "0.2.0" },
+          appCapabilities: {},
+        }, 10000);
+        applyHostContext(init && init.hostContext);
+        notify("ui/notifications/initialized", {});
+      } catch (e) {
+        console.warn("ui/initialize failed", e);
+      }
+    }
+    try { const d = parseSnapshot(document.documentElement.outerHTML); if (d) setData(d); } catch {}
+    load(false);
+  })();
+})();
+</script>
+</body>
+</html>

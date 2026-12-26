@@ -1,0 +1,80 @@
+# goose AI Usage Dashboard
+
+ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の **5 時間枠と週間枠の使用率・リセット時刻**を 1 つのダッシュボードにまとめる、[goose](https://github.com/block/goose) 用の MCP App 拡張と CLI です。
+
+*An MCP App extension and CLI for goose that shows 5-hour and weekly usage windows for ChatGPT (Codex), Claude and Google AI Pro (Antigravity) in one dashboard. Python standard library only; every path, URL and host can be injected at runtime via CLI flags or `AI_USAGE_*` environment variables.*
+
+| サービス | 取得元（既定） | 必要なもの |
+|---|---|---|
+| ChatGPT | `chatgpt.com/backend-api/wham/usage`（Codex の 5 時間枠・週間枠） | goose の ChatGPT ログイン、または `codex login` |
+| Claude | `api.anthropic.com/api/oauth/usage`（5 時間枠・週間枠） | Claude Code へのログイン（macOS キーチェーンまたは認証情報ファイル） |
+| Google AI Pro | 起動中の Antigravity のローカル API `RetrieveUserQuotaSummary`（グループ別の 5 時間枠・週間枠。使えない場合はモデル別クォータ） | Antigravity の起動 |
+
+- 依存なし（Python 3.9 以上の標準ライブラリのみ。macOS の `/usr/bin/python3` で動く）
+- **トークンのリフレッシュはしません。** 各 CLI のログイン状態を壊さないためです。期限切れなら各ツールで再ログインしてください。
+- 取得に失敗したときは、前回成功したデータを「古いデータ」として表示します（キャッシュは `--cache-dir`）。
+- **メールアドレスは既定で出力しません。** 必要なら `--include-email`。
+
+> ⚠ 使用量 API はいずれも非公開のエンドポイントで、予告なく変わる可能性があります。各サービスの利用規約は利用者自身で確認してください。このツールは各社とは無関係です。
+
+## 使い方
+
+```sh
+git clone https://github.com/sh05/goose-usage-dashboard.git
+cd goose-usage-dashboard
+python3 -I server.py --check-auth   # 各サービスの認証状態
+python3 -I server.py --print        # 最新スナップショットを JSON で出力
+python3 -I server.py                # 引数なし（設定の引数だけでも可）で MCP サーバー (stdio)
+```
+
+### goose に登録する
+
+[`examples/goose-config.yaml`](examples/goose-config.yaml) を `~/.config/goose/config.yaml` の `extensions` に追加します。チャットで「AI の使用量を見せて」と頼むと、`get_ai_usage` の結果としてダッシュボードがインライン表示されます。
+
+### goose の Apps 画面に置く
+
+`build_app.py` が、最新スナップショット入りの HTML を `--out`（既定 `~/.local/share/goose/apps/ai-usage-dashboard.html`）に書き出します。定期的に更新するには [`examples/launchd.plist.template`](examples/launchd.plist.template) を使います。
+
+Apps のアプリは `apps` 拡張に紐づくため、`get_ai_usage` を直接呼べません（provider が claude-code の場合、外部拡張は goose 本体ではなく claude CLI 側で動くため）。代わりに自分自身の HTML を `resources/read` で読み直してデータを得ます。
+
+## 設定
+
+すべての値は**コマンドライン引数 > 環境変数 > 既定値**の順で決まります。MCP サーバーとして使う場合は、goose の設定の `args` か `envs` で渡します。
+
+| 引数 | 環境変数 | 既定値 | 内容 |
+|---|---|---|---|
+| `--providers` | `AI_USAGE_PROVIDERS` | `chatgpt,claude,google` | 取得するサービス（カンマ区切り。chatgpt,claude,google） |
+| `--cache-dir` | `AI_USAGE_CACHE_DIR` | `~/.cache/goose-usage-dashboard` | 前回成功値のキャッシュを置くディレクトリ |
+| `--http-timeout` | `AI_USAGE_HTTP_TIMEOUT` | `15.0` | HTTP のタイムアウト（秒） |
+| `--min-fetch-interval` | `AI_USAGE_MIN_FETCH_INTERVAL` | `30.0` | この秒数以内の再取得はキャッシュを返す |
+| `--chatgpt-usage-url` | `AI_USAGE_CHATGPT_USAGE_URL` | `https://chatgpt.com/backend-api/wham/usage` | ChatGPT (Codex) の使用量 API の URL |
+| `--goose-chatgpt-tokens` | `AI_USAGE_GOOSE_CHATGPT_TOKENS` | `~/.config/goose/chatgpt_codex/tokens.json` | goose の ChatGPT トークンファイル |
+| `--codex-home` | `AI_USAGE_CODEX_HOME` | `~/.codex` | Codex CLI のホーム（auth.json を探す） |
+| `--claude-usage-url` | `AI_USAGE_CLAUDE_USAGE_URL` | `https://api.anthropic.com/api/oauth/usage` | Claude の使用量 API の URL |
+| `--claude-keychain-service` | `AI_USAGE_CLAUDE_KEYCHAIN_SERVICE` | `Claude Code-credentials` | Claude Code の認証情報を探す macOS キーチェーンのサービス名 |
+| `--claude-credentials-file` | `AI_USAGE_CLAUDE_CREDENTIALS_FILE` | `~/.claude/.credentials.json` | キーチェーンにない場合に読む Claude の認証情報ファイル |
+| `--antigravity-daemon-dir` | `AI_USAGE_ANTIGRAVITY_DAEMON_DIR` | `~/.gemini/antigravity/daemon` | Antigravity の hub_*.json があるディレクトリ |
+| `--antigravity-host` | `AI_USAGE_ANTIGRAVITY_HOST` | `127.0.0.1` | Antigravity のローカル API のホスト |
+| `--locale` | `AI_USAGE_LOCALE` | `ja` | Antigravity API に渡す locale |
+| `--include-email` / `--hide-email` | `AI_USAGE_INCLUDE_EMAIL` | 出さない | API が返すメールアドレスを出力に含めるか |
+| `--out`（build_app.py のみ） | `AI_USAGE_APP_OUT` | `~/.local/share/goose/apps/ai-usage-dashboard.html` | Apps 用 HTML の出力先 |
+
+例：
+
+```sh
+# Claude と ChatGPT だけ、キャッシュを別の場所に
+python3 -I server.py --print --providers claude,chatgpt --cache-dir /tmp/usage-cache
+
+# 環境変数で渡す
+AI_USAGE_PROVIDERS=google AI_USAGE_ANTIGRAVITY_HOST=127.0.0.1 python3 -I server.py --print
+```
+
+## 開発
+
+```sh
+python3 -I -m unittest discover -s tests   # ネットワークに出ない単体テスト
+```
+
+## ライセンス
+
+[Apache License 2.0](LICENSE)

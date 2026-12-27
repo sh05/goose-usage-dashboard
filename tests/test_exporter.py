@@ -100,7 +100,8 @@ class EndpointTests(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         base = 'http://127.0.0.1:%d' % httpd.server_port
         with mock.patch.object(exporter.server, 'snapshot', side_effect=AssertionError('upstream called')) as snapshot, \
-             mock.patch.object(exporter.server, 'render_dashboard_html', return_value='<html>cached</html>'):
+             mock.patch.object(exporter.server, 'render_dashboard_html', return_value='<html>cached</html>'), \
+             mock.patch.object(exp, 'healthy', return_value=True):
             for path, content_type, fragment in [
                 ('/metrics?x=1', 'text/plain', b'ai_usage_exporter_last_attempt'),
                 ('/usage.json', 'application/json', b'"generatedAt": "cached"'),

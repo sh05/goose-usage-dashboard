@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import sys
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -112,6 +113,14 @@ def atomic_write(path, content):
             os.unlink(tmp)
 
 
+def safe_log(message):
+    # Logging must never terminate the collection worker (e.g. closed stderr).
+    try:
+        print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 class Exporter:
     def __init__(self, interval=60, overrides=None, include_email=False, prom_file=None, json_file=None, app_file=None):
         self.interval, self.overrides, self.include_email = interval, overrides or {}, include_email
@@ -120,6 +129,16 @@ class Exporter:
         self.data = {"generatedAt": None, "providers": [{"id": p, "name": name, "status": "error", "account": None, "windows": []} for p, name, _ in server.enabled_providers()]}
         self.last_attempt = self.last_success = self.failures = 0
         self.stop_event = threading.Event()
+        self.worker = None
+        self.last_cycle = 0
+        self.started_at = time.time()
+
+    def healthy(self):
+        if self.worker is None or not self.worker.is_alive():
+            return False
+        with self.lock:
+            last = self.last_cycle
+        return bool(last and time.time() - last <= max(300, self.interval * 3 + 180))
 
     def collect(self):
         now = time.time()
@@ -144,8 +163,9 @@ class Exporter:
                     if p['status'] == 'ok':
                         p['stale'] = {k: copy.deepcopy(p[k]) for k in ('windows', 'plan', 'account', 'fetchedAt', 'perModel') if k in p}
                     p['status'] = 'error'
-            print('usage exporter: collection failed', file=__import__('sys').stderr, flush=True)
+            safe_log('usage exporter: collection failed\n' + traceback.format_exc())
         data, prom = self.render()
+        file_failed = False
         for path, content in ((self.prom_file, prom), (self.json_file, json.dumps(data, ensure_ascii=False, indent=2) + '\n'),
                               (self.app_file, None)):
             if not path:
@@ -155,7 +175,12 @@ class Exporter:
                     content = server.render_dashboard_html(data, manifest=build_app.MANIFEST)
                 atomic_write(path, content)
             except Exception:
-                print('usage exporter: file export failed', file=__import__('sys').stderr, flush=True)
+                safe_log('usage exporter: file export failed\n' + traceback.format_exc())
+                file_failed = True
+        if file_failed:
+            raise RuntimeError('one or more file exports failed')
+        with self.lock:
+            self.last_cycle = time.time()
 
     def render(self):
         with self.lock:
@@ -164,8 +189,25 @@ class Exporter:
 
     def run(self):
         while not self.stop_event.is_set():
-            self.collect()
+            try:
+                self.collect()
+            except Exception:
+                with self.lock:
+                    self.failures += 1
+                safe_log('usage exporter: unexpected worker failure; retrying\n' + traceback.format_exc())
             self.stop_event.wait(self.interval)
+
+
+def watchdog(exporter):
+    """Exit if the worker dies or an attempt hangs, so launchd KeepAlive can restart us."""
+    while not exporter.stop_event.wait(30):
+        with exporter.lock:
+            attempt, cycle = exporter.last_attempt, exporter.last_cycle
+        dead = not exporter.worker.is_alive()
+        stuck = attempt > cycle and time.time() - attempt > max(600, exporter.interval * 3 + 180)
+        if dead or stuck:
+            safe_log('usage exporter: collector stopped or stuck; exiting for supervisor restart')
+            os._exit(1)
 
 
 def handler_for(exporter):
@@ -178,7 +220,8 @@ def handler_for(exporter):
             elif path == '/usage.json':
                 body, kind, status = json.dumps(data, ensure_ascii=False), 'application/json; charset=utf-8', 200
             elif path == '/healthz':
-                body, kind, status = 'ok\n', 'text/plain; charset=utf-8', 200
+                ok = exporter.healthy()
+                body, kind, status = ('ok\n' if ok else 'collector unavailable or stale\n'), 'text/plain; charset=utf-8', (200 if ok else 503)
             elif path == '/':
                 body, kind, status = server.render_dashboard_html(data), 'text/html; charset=utf-8', 200
             else:
@@ -220,7 +263,9 @@ def main(argv=None):
     exporter = Exporter(args.interval, overrides, cfg.include_email, args.prom_file, args.json_file, args.app_file)
     httpd = ThreadingHTTPServer((args.host, args.port), handler_for(exporter))
     worker = threading.Thread(target=exporter.run, daemon=True)
+    exporter.worker = worker
     worker.start()
+    threading.Thread(target=watchdog, args=(exporter,), daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

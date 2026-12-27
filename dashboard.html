@@ -90,7 +90,7 @@
   .kpi { padding: 10px 18px; position: relative; overflow: hidden; }
   .kpi .k { font-size: 11px; color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
   .kpi .v { font-size: 24px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
-  .kpi .s { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .kpi .s { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
   .kpi::before { content: ""; position: absolute; right: -30px; top: -30px; width: 110px; height: 110px; border-radius: 50%;
     background: radial-gradient(circle, color-mix(in srgb, var(--kc, var(--gg-a)) 45%, transparent), transparent 70%); }
 
@@ -162,7 +162,11 @@
   .msg.limit { background: color-mix(in srgb, var(--warn) 14%, transparent); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
   .msg .hint { margin-top: 6px; padding-top: 6px; border-top: 1px dashed color-mix(in srgb, var(--bad) 35%, transparent); color: var(--fg); opacity: .9; line-height: 1.45; }
   .msg .cmd { display: inline-block; margin-top: 5px; padding: 2px 7px; border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: color-mix(in srgb, var(--card) 80%, #000 10%); border: 1px solid var(--line); user-select: all; }
-  .stale { font-size: 11px; color: var(--warn); margin-bottom: 10px; }
+  .stale { font-size: 12px; color: var(--warn); margin-bottom: 10px; font-weight: 700; }
+  .stale-values { border: 2px dashed var(--warn); border-radius: 14px; padding: 10px; }
+  .stale-values::before { content: "⚠ この枠内の値はすべて過去の値（現在の状態ではありません）"; display: block; color: var(--warn); font-size: 12px; font-weight: 700; margin-bottom: 10px; }
+  .snapshot-warning { margin-bottom: 12px; padding: 14px 18px; border: 2px solid var(--bad); color: var(--fg); font-weight: 600; }
+  .snapshot-warning strong { color: var(--bad); }
 
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
   .stat { padding: 8px 10px; border-radius: 12px; background: var(--glass); border: 1px solid var(--line); min-width: 0; }
@@ -225,6 +229,7 @@
     <div class="clock"><b class="num" id="clock">--:--:--</b><small id="date"></small></div>
   </header>
 
+  <div class="snapshot-warning glass" id="snapshot-warning" role="alert" hidden></div>
   <section class="kpis" id="kpis"></section>
   <main class="grid" id="grid">
     <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
@@ -241,6 +246,14 @@
   let fetching = false;
   let lastFetch = 0;
   let firstRender = true;
+  // A snapshot older than two refresh cycles cannot be presented as current.
+  const SNAPSHOT_MAX_AGE_MS = 10 * 60 * 1000;
+  let loadError = null;
+  let lastSnapshotStale = false;
+  function snapshotStale() {
+    const t = Date.parse(data?.generatedAt);
+    return !!loadError || !Number.isFinite(t) || Date.now() - t > SNAPSHOT_MAX_AGE_MS;
+  }
 
   // ------------------------------------------------------------ MCP Apps bridge (postMessage JSON-RPC)
   let nextId = 1;
@@ -269,7 +282,7 @@
     }
     switch (m.method) {
       case "ui/notifications/tool-result":
-        if (m.params && m.params.structuredContent) setData(m.params.structuredContent);
+        if (m.params && m.params.structuredContent) { loadError = null; setData(m.params.structuredContent); }
         break;
       case "ui/notifications/host-context-changed":
         applyHostContext(m.params);
@@ -361,17 +374,24 @@
         }
         if (!d) d = await loadSnapshot();
       }
+      loadError = null;
       setData(d);
-      if (force) toast(isHttpStandalone ? "✓ 保存済みの最新データを表示しました" : "✓ 使用量データを更新しました");
+      if (force) toast(snapshotStale() ? "⚠ 最新のスナップショットを確認できません" : "取得結果を表示しました（各サービスの状態を確認してください）");
     } catch (e) {
-      setStatus("取得失敗", "var(--bad)");
-      $("#meta").textContent = "取得失敗: " + e.message;
-      if (!data) $("#grid").innerHTML = `<div class="empty glass">データを取得できませんでした。<br>${esc(e.message)}</div>`;
+      loadError = e.message;
+      if (data) render();
+      else {
+        setStatus("取得失敗", "var(--bad)");
+        $("#meta").textContent = "取得失敗: " + e.message;
+        $("#snapshot-warning").hidden = false;
+        $("#snapshot-warning").textContent = "データ取得失敗。表示できるスナップショットがありません: " + e.message;
+        $("#grid").innerHTML = `<div class="empty glass">データを取得できませんでした。<br>${esc(e.message)}</div>`;
+      }
     } finally {
       fetching = false; $("#refresh").disabled = false; lastFetch = Date.now();
     }
   }
-  function setData(d) { data = d; record(d); render(); }
+  function setData(d) { data = d; if (!snapshotStale()) record(d); render(); }
 
   // ------------------------------------------------------------ helpers
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -397,6 +417,10 @@
     const s = Math.round((Date.now() - new Date(iso)) / 1000);
     return s < 60 ? `${Math.max(0, s)}秒前` : s < 3600 ? `${Math.round(s / 60)}分前` : `${Math.round(s / 3600)}時間前`;
   };
+  function successTime(iso) {
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? `${new Date(t).toLocaleString("ja-JP")}（${fmtAgo(iso)}）` : "不明";
+  }
   // Google の 5h 枠は「最初の使用から 5h」。未使用時はリセット時刻 ≒ 現在+5h
   const isIdle = (w) => w.usedPercent === 0 && w.windowSeconds === 18000 && (!w.resetsAt || (new Date(w.resetsAt) - Date.now()) > 4.9 * 3600 * 1000);
   const elapsedPct = (w) => {
@@ -435,14 +459,16 @@
         stroke-dasharray="${c}" stroke-dashoffset="${firstRender ? c : c * (1 - (p || 0) / 100)}" data-off="${c * (1 - (p || 0) / 100)}" style="transition:stroke-dashoffset 1.2s cubic-bezier(.2,.9,.2,1)"/></svg>`;
   }
 
-  function hero(w, label) {
+  function hero(w, label, stale = false) {
     const p = w ? w.usedPercent : null;
-    const idle = w && isIdle(w);
+    const idle = !stale && w && isIdle(w);
     return `<div class="hero">
       <div class="ring">${ringSVG(p)}<div class="center"><div><b class="num" data-count="${p ?? ""}">${p == null ? "—" : 0}<sup>%</sup></b><small>使用中</small></div></div></div>
       <div class="info">
         <span class="k">${esc(label || "5時間ウィンドウ")}</span>
-        ${w ? (idle
+        ${w ? (stale
+          ? `<span class="at">記録されたリセット時刻: ${w.resetsAt ? esc(successTime(w.resetsAt).replace(/（.*$/, "")) : "不明"}（現在の予定ではありません）</span>`
+          : idle
           ? `<span class="countdown idle">未使用</span><span class="at">使い始めてから5時間でリセット</span>`
           : `<span class="countdown num" data-left="${esc(w.resetsAt)}">${fmtLeft(w.resetsAt)}</span>
              <span class="at">${fmtAt(w.resetsAt)} にリセット</span>
@@ -466,9 +492,9 @@
     </div>`;
   }
 
-  function bar(w) {
+  function bar(w, stale = false) {
     const p = w.usedPercent;
-    const sub = isIdle(w) ? "未使用" : w.resetsAt ? `リセットまで <span class="num" data-left="${esc(w.resetsAt)}">${fmtLeft(w.resetsAt)}</span> · ${fmtAt(w.resetsAt)}` : "";
+    const sub = stale ? (w.resetsAt ? `記録されたリセット時刻: ${esc(new Date(w.resetsAt).toLocaleString("ja-JP"))}（現在の予定ではありません）` : "リセット時刻不明") : isIdle(w) ? "未使用" : w.resetsAt ? `リセットまで <span class="num" data-left="${esc(w.resetsAt)}">${fmtLeft(w.resetsAt)}</span> · ${fmtAt(w.resetsAt)}` : "";
     return `<div class="row">
       <span class="lbl">${esc(w.label)}</span><span class="val num" style="color:${level(p)}">${pct(p)}</span>
       <div class="bar"><i data-w="${Math.max(p ?? 0, p ? 2 : 0)}" style="width:${firstRender ? 0 : Math.max(p ?? 0, p ? 2 : 0)}%;${p >= 50 ? `--c:${level(p)}` : ""}"></i></div>
@@ -490,28 +516,32 @@
       <circle cx="${last[0]}" cy="${last[1]}" r="3.5" fill="var(--b)"/></svg></div>`;
   }
 
-  function head(p, src) {
+  function head(p, src, stale) {
     return `<div class="head"><div class="brand">${ICONS[p.id] || ICONS.google}</div>
-      <div><span class="name">${esc(p.name)}</span><span class="acct">${esc(src.account || p.source || "")}</span></div>
-      ${src.plan ? `<span class="badge">${esc(src.plan)}</span>` : ""}</div>`;
+      <div><span class="name">${esc(p.name)}</span><span class="acct">${esc(src.account || p.source || "")}${stale && src.account ? "（過去の情報）" : ""}</span></div>
+      ${src.plan ? `<span class="badge">${esc(src.plan)}${stale ? "（過去）" : ""}</span>` : ""}</div>`;
   }
   function notices(p, src) {
     let s = "";
     if (p.status !== "ok") {
-      let detail = esc(p.error || p.status);
+      const title = p.status === "rate_limit" ? "使用量 API の取得制限（サービスの利用上限とは限りません）" : "使用量の取得に失敗";
+      let detail = `<strong>⚠ ${title}</strong><br>${esc(p.error || p.status)}`;
       if (p.hint || p.loginCommand) {
         detail += `<div class="hint">${p.hint ? esc(p.hint) : ""}${p.loginCommand ? `<div><code class="cmd">${esc(p.loginCommand)}</code></div>` : ""}</div>`;
       }
-      s += `<div class="msg">${detail}</div>`;
-      if (p.stale) s += `<div class="stale">⏳ 以下は ${fmtAgo(p.stale.fetchedAt)} 取得の古いデータです</div>`;
+      s += `<div class="msg" role="alert">${detail}</div>`;
+      s += `<div class="stale">最終成功: ${esc(successTime(p.stale?.fetchedAt))}${p.stale ? "。以下は過去の値です。" : "。表示できる過去の値はありません。"}</div>`;
+    } else if (snapshotStale()) {
+      s += `<div class="stale">最終成功: ${esc(successTime(p.fetchedAt))}。以下は現在の状態ではありません。</div>`;
     }
-    if (src.limitReached) s += `<div class="msg limit">⚠ 上限に到達しています</div>`;
+    if (src.limitReached && p.status === "ok" && !snapshotStale()) s += `<div class="msg limit">⚠ 使用量の上限に到達しています</div>`;
     return s;
   }
   const foot = (p) => `<div class="foot"><span>${esc(p.source || "")}</span><span>${p.status === "ok" ? "取得 " + fmtAgo(p.fetchedAt) : ""}</span></div>`;
 
   function card(p, i) {
-    const src = p.status === "ok" ? p : (p.stale ? { ...p, ...p.stale } : p);
+    const stale = p.status !== "ok" || snapshotStale();
+    const src = p.status === "ok" ? p : (p.stale ? { ...p, ...p.stale } : { ...p, windows: [], perModel: false });
     const wins = src.windows || [];
     const prim = wins.filter((w) => w.primary);
     const rest = wins.filter((w) => !w.primary);
@@ -537,49 +567,52 @@
       };
       const gbar = (g) => {
         const w = { ...g, label: `${famName(g)}（${g.models.length}モデル）` };
-        return bar(w).replace(/<\/div>$/, chipsOf(g) + "</div>");
+        return bar(w, stale).replace(/<\/div>$/, chipsOf(g) + "</div>");
       };
       const pg = groupOf(prim), rg = groupOf(rest);
       const top = pg[0];
       return `<section class="card glass ${esc(p.id)}" style="--i:${i}">
-        ${head(p, src)}${notices(p, src)}
-        <div class="body">${hero(top, top ? `5時間ウィンドウ · ${famName(top)}` : "5時間ウィンドウ")}${stats(top)}
+        ${head(p, src, stale)}${notices(p, src)}
+        <div class="body ${stale ? "stale-values" : ""}">${hero(top, top ? `5時間ウィンドウ · ${famName(top)}` : "5時間ウィンドウ", stale)}${stale ? "" : stats(top)}
         ${pg.length > 1 ? `<div class="bars"><h3>5時間枠</h3>${pg.map(gbar).join("")}</div>`
           : pg.length ? `<div class="bars"><h3>5時間枠の対象（${pg[0].models.length}モデル）</h3>${chipsOf(pg[0])}</div>` : ""}
         ${rg.length ? `<div class="bars"><h3>長期枠</h3>${rg.map(gbar).join("")}</div>` : ""}
-        ${spark(p.id)}</div>
+        ${stale ? "" : spark(p.id)}</div>
         ${foot(p)}</section>`;
     }
     return `<section class="card glass ${esc(p.id)}" style="--i:${i}">
-      ${head(p, src)}${notices(p, src)}
-      <div class="body">${wins.length ? hero(prim[0], prim.length > 1 ? prim[0].label : undefined) + stats(prim[0]) : (p.status === "ok" ? `<div class="msg">使用量データがありません</div>` : "")}
-      ${prim.length > 1 ? `<div class="bars"><h3>5時間枠</h3>${prim.map(bar).join("")}</div>` : ""}
-      ${rest.length ? `<div class="bars"><h3>長期枠</h3>${rest.map(bar).join("")}</div>` : ""}
-      ${spark(p.id)}</div>
+      ${head(p, src, stale)}${notices(p, src)}
+      <div class="body ${stale && wins.length ? "stale-values" : ""}">${wins.length ? hero(prim[0], prim.length > 1 ? prim[0].label : undefined, stale) + (stale ? "" : stats(prim[0])) : (p.status === "ok" ? `<div class="msg">使用量データがありません</div>` : "")}
+      ${prim.length > 1 ? `<div class="bars"><h3>5時間枠</h3>${prim.map((w) => bar(w, stale)).join("")}</div>` : ""}
+      ${rest.length ? `<div class="bars"><h3>長期枠</h3>${rest.map((w) => bar(w, stale)).join("")}</div>` : ""}
+      ${stale ? "" : spark(p.id)}</div>
       ${foot(p)}</section>`;
   }
 
   function kpis() {
     const ps = data.providers || [];
-    const all = ps.flatMap((p) => ((p.status === "ok" ? p : p.stale) || {}).windows?.map((w) => ({ ...w, pid: p.id, pname: p.name })) || []);
+    const fresh = snapshotStale() ? [] : ps.filter((p) => p.status === "ok");
+    const all = fresh.flatMap((p) => (p.windows || []).map((w) => ({ ...w, pid: p.id, pname: p.name })));
+    const partial = fresh.length < ps.length || !ps.length;
+    const scope = partial ? `取得成功 ${fresh.length}/${ps.length} サービスのみ（他は不明）` : `取得成功 ${fresh.length}/${ps.length} サービス`;
     const max = all.reduce((m, w) => (w.usedPercent ?? -1) > (m?.usedPercent ?? -1) ? w : m, null);
     const upcoming = all.filter((w) => w.primary && w.resetsAt && !isIdle(w) && new Date(w.resetsAt) > Date.now())
       .sort((a, b) => new Date(a.resetsAt) - new Date(b.resetsAt))[0];
-    const okN = ps.filter((p) => p.status === "ok").length;
-    const limitN = ps.filter((p) => p.limitReached).length;
+    const okN = fresh.length;
+    const limitN = fresh.filter((p) => p.limitReached).length;
     const avg = ps.map((p) => all.filter((w) => w.pid === p.id && w.primary && w.usedPercent != null)
       .reduce((m, w) => (!m || w.usedPercent > m.usedPercent ? w : m), null)).filter(Boolean);
-    const avgV = avg.length ? avg.reduce((s, w) => s + w.usedPercent, 0) / avg.length : 0;
+    const avgV = avg.length ? avg.reduce((s, w) => s + w.usedPercent, 0) / avg.length : null;
     $("#kpis").innerHTML = `
       <div class="kpi glass" style="--kc:${level(max?.usedPercent)}"><div class="k">最大使用率</div>
-        <div class="v num" style="color:${level(max?.usedPercent)}">${pct(max?.usedPercent)}</div><div class="s">${esc(max ? `${max.pname} · ${max.label}` : "—")}</div></div>
+        <div class="v num" style="color:${level(max?.usedPercent)}">${pct(max?.usedPercent)}</div><div class="s">${esc(max ? `${max.pname} · ${max.label} · ${scope}` : `データなし · ${scope}`)}</div></div>
       <div class="kpi glass" style="--kc:var(--gg-a)"><div class="k">次のリセット</div>
-        <div class="v num" ${upcoming ? `data-left="${esc(upcoming.resetsAt)}"` : ""}>${upcoming ? fmtLeft(upcoming.resetsAt) : "—"}</div><div class="s">${esc(upcoming ? `${upcoming.pname} · ${fmtAt(upcoming.resetsAt)}` : "稼働中の5時間枠なし")}</div></div>
+        <div class="v num" ${upcoming ? `data-left="${esc(upcoming.resetsAt)}"` : ""}>${upcoming ? fmtLeft(upcoming.resetsAt) : "—"}</div><div class="s">${esc(upcoming ? `${upcoming.pname} · ${fmtAt(upcoming.resetsAt)} · ${scope}` : `予定なし / 不明 · ${scope}`)}</div></div>
       <div class="kpi glass" style="--kc:var(--cl-a)"><div class="k">5時間枠 平均</div>
-        <div class="v num">${avgV.toFixed(1)}<span style="font-size:15px;color:var(--muted)">%</span></div><div class="s">${avg.length} サービスの5時間枠</div></div>
+        <div class="v num">${avgV == null ? "—" : avgV.toFixed(1) + '<span style="font-size:15px;color:var(--muted)">%</span>'}</div><div class="s">${avg.length} サービスの5時間枠 · ${scope}</div></div>
       <div class="kpi glass" style="--kc:${limitN ? "var(--bad)" : "var(--ok)"}"><div class="k">ステータス</div>
-        <div class="v num">${okN}<span style="font-size:15px;color:var(--muted)">/${ps.length}</span></div><div class="s">${limitN ? `⚠ ${limitN} 件が上限到達` : "すべて上限内 ✓"}</div></div>`;
-    const lvl = limitN ? ["上限到達あり", "var(--bad)"] : okN < ps.length ? ["一部取得失敗", "var(--warn)"] : (max?.usedPercent ?? 0) >= 80 ? ["残りわずか", "var(--warn)"] : ["すべて正常", "var(--ok)"];
+        <div class="v num">${okN}<span style="font-size:15px;color:var(--muted)">/${ps.length}</span></div><div class="s">${limitN ? `⚠ ${limitN} 件が使用量上限到達 · ${scope}` : partial ? `他の状態は不明 · ${scope}` : "すべて上限内 ✓"}</div></div>`;
+    const lvl = snapshotStale() ? ["データが古い / 取得失敗", "var(--bad)"] : limitN ? ["上限到達あり", "var(--bad)"] : partial ? ["一部取得失敗 / 不明", "var(--warn)"] : (max?.usedPercent ?? 0) >= 80 ? ["残りわずか", "var(--warn)"] : ["すべて正常", "var(--ok)"];
     setStatus(...lvl);
   }
 
@@ -588,7 +621,8 @@
     const H = 24 * 3600 * 1000, now = Date.now();
     const evs = [];
     for (const p of ps) {
-      const src = (p.status === "ok" ? p : p.stale) || {};
+      if (snapshotStale() || p.status !== "ok") continue;
+      const src = p;
       const seen = new Set();
       for (const w of src.windows || []) {
         if (!w.resetsAt || isIdle(w)) continue;
@@ -606,11 +640,11 @@
       const d = new Date(now + h * 3600 * 1000);
       return `<span class="tick num" style="left:${(h / 24) * 100}%">${h === 0 ? "" : d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}</span>`;
     }).join("");
-    el.innerHTML = `<h2>⏱ リセットタイムライン <span>今から24時間以内</span></h2>
+    el.innerHTML = `<h2>⏱ リセットタイムライン <span>今から24時間以内 · 取得成功したサービスのみ（失敗・古いデータは除外）</span></h2>
       <div class="tl"><div class="axis"></div>${ticks}<div class="now"></div>
       ${evs.map((e, i) => `<div class="ev ${esc(e.pid)} ${i % 2 ? "lo" : ""}" style="left:${Math.min(98, Math.max(2, ((e.t - now) / H) * 100))}%" title="${esc(e.name)} ${esc(e.label)} — ${fmtAt(new Date(e.t).toISOString())}">
         <span>${esc(e.name)} · ${new Date(e.t).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" })}</span><i></i></div>`).join("")}
-      ${evs.length ? "" : `<div style="position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:12px">24時間以内のリセット予定はありません</div>`}</div>`;
+      ${evs.length ? "" : `<div style="position:absolute;inset:0;display:grid;place-items:center;color:var(--muted);font-size:12px">取得成功分に24時間以内の予定なし（その他は不明）</div>`}</div>`;
   }
 
   function animateIn() {
@@ -633,10 +667,14 @@
 
   function render() {
     if (!data) return;
+    lastSnapshotStale = snapshotStale();
+    const warning = $("#snapshot-warning");
+    warning.hidden = !lastSnapshotStale;
+    warning.innerHTML = lastSnapshotStale ? `<strong>⚠ スナップショット全体が古い / 現在の状態は不明</strong><br>${loadError ? `取得失敗: ${esc(loadError)}。` : "更新時刻が不明、または10分以上更新されていません。"} 最終スナップショット: ${esc(successTime(data.generatedAt))}。表示値は現在の使用量ではありません。` : "";
     $("#grid").innerHTML = (data.providers || []).map(card).join("");
     kpis();
     timeline();
-    $("#meta").textContent = `最終更新 ${new Date(data.generatedAt).toLocaleTimeString("ja-JP")} · ${(data.providers || []).length} サービスを監視中`;
+    $("#meta").textContent = `スナップショット ${successTime(data.generatedAt)} · ${(data.providers || []).length} サービス`;
     animateIn();
     firstRender = false;
     requestAnimationFrame(reportSize);
@@ -672,6 +710,7 @@
     document.querySelectorAll("[data-elapsed]").forEach((el) => {
       try { const o = JSON.parse(el.dataset.elapsed); el.style.width = elapsedPct({ resetsAt: o.r, windowSeconds: o.s }) + "%"; } catch {}
     });
+    if (data && snapshotStale() !== lastSnapshotStale) render();
     if (data && !fetching && Date.now() - lastFetch > 30000) {
       const passed = data.providers.some((p) => (p.windows || []).some((w) => w.primary && w.resetsAt && !isIdle(w) && new Date(w.resetsAt) < Date.now()));
       if (passed) load(true);
@@ -681,7 +720,7 @@
   setInterval(() => { if (!isHttpStandalone && $("#auto").checked && !document.hidden) load(true); }, AUTO_REFRESH_MS);
   // スナップショット / HTTP 配信利用時は常駐 exporter の定期更新を 1 分ごとに読み直す
   setInterval(() => { if ((toolUnavailable || isHttpStandalone) && $("#auto").checked && !document.hidden) load(false); }, 60 * 1000);
-  setInterval(() => { if (data) timeline(); }, 60000);
+  setInterval(() => { if (data && !fetching) render(); }, 60000);
   $("#refresh").addEventListener("click", () => load(true));
   document.addEventListener("keydown", (e) => { if ((e.key === "r" || e.key === "R") && !e.metaKey && !e.ctrlKey) load(true); });
 

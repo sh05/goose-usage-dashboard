@@ -8,7 +8,7 @@ ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の **5 時間枠と週�
 |---|---|---|
 | ChatGPT | `chatgpt.com/backend-api/wham/usage`（Codex の 5 時間枠・週間枠） | goose の ChatGPT ログイン、または `codex login` |
 | Claude | `api.anthropic.com/api/oauth/usage`（5 時間枠・週間枠） | Claude Code へのログイン（macOS キーチェーンまたは認証情報ファイル） |
-| Google AI Pro | 起動中の Antigravity のローカル API `RetrieveUserQuotaSummary`（グループ別の 5 時間枠・週間枠。使えない場合はモデル別クォータ） | Antigravity の起動 |
+| Google AI Pro | 主系: Antigravity CLI（`agy usage --json` / `agy -p "/usage" --output-format json`、グループ別の 5 時間枠・週間枠）。フォールバック: 起動中の Antigravity アプリのローカル API（`RetrieveUserQuotaSummary` → モデル別クォータ） | `agy` のログイン（アプリ未起動でも取得可）。`agy` が使えない場合は Antigravity アプリの起動 |
 
 - 依存なし（Python 3.9 以上の標準ライブラリのみ。macOS の `/usr/bin/python3` で動く）
 - **トークンのリフレッシュはしません。** 各 CLI のログイン状態を壊さないためです。期限切れなら各ツールで再ログインしてください。
@@ -45,7 +45,7 @@ Apps のアプリは `apps` 拡張に紐づくため、`get_ai_usage` を直接�
 |---|---|---|---|
 | `--providers` | `AI_USAGE_PROVIDERS` | `chatgpt,claude,google` | 取得するサービス（カンマ区切り。chatgpt,claude,google） |
 | `--cache-dir` | `AI_USAGE_CACHE_DIR` | `~/.cache/goose-usage-dashboard` | 前回成功値のキャッシュを置くディレクトリ |
-| `--http-timeout` | `AI_USAGE_HTTP_TIMEOUT` | `15.0` | HTTP のタイムアウト（秒） |
+| `--http-timeout` | `AI_USAGE_HTTP_TIMEOUT` | `15.0` | HTTP・CLI 実行のタイムアウト（秒） |
 | `--min-fetch-interval` | `AI_USAGE_MIN_FETCH_INTERVAL` | `30.0` | この秒数以内の再取得はキャッシュを返す |
 | `--chatgpt-usage-url` | `AI_USAGE_CHATGPT_USAGE_URL` | `https://chatgpt.com/backend-api/wham/usage` | ChatGPT (Codex) の使用量 API の URL |
 | `--goose-chatgpt-tokens` | `AI_USAGE_GOOSE_CHATGPT_TOKENS` | `~/.config/goose/chatgpt_codex/tokens.json` | goose の ChatGPT トークンファイル |
@@ -53,9 +53,11 @@ Apps のアプリは `apps` 拡張に紐づくため、`get_ai_usage` を直接�
 | `--claude-usage-url` | `AI_USAGE_CLAUDE_USAGE_URL` | `https://api.anthropic.com/api/oauth/usage` | Claude の使用量 API の URL |
 | `--claude-keychain-service` | `AI_USAGE_CLAUDE_KEYCHAIN_SERVICE` | `Claude Code-credentials` | Claude Code の認証情報を探す macOS キーチェーンのサービス名 |
 | `--claude-credentials-file` | `AI_USAGE_CLAUDE_CREDENTIALS_FILE` | `~/.claude/.credentials.json` | キーチェーンにない場合に読む Claude の認証情報ファイル |
-| `--antigravity-daemon-dir` | `AI_USAGE_ANTIGRAVITY_DAEMON_DIR` | `~/.gemini/antigravity/daemon` | Antigravity の hub_*.json があるディレクトリ |
-| `--antigravity-host` | `AI_USAGE_ANTIGRAVITY_HOST` | `127.0.0.1` | Antigravity のローカル API のホスト |
-| `--locale` | `AI_USAGE_LOCALE` | `ja` | Antigravity API に渡す locale |
+| `--agy-bin` | `AI_USAGE_AGY_BIN` | `agy` | Antigravity CLI (`agy`) のコマンド名またはフルパス |
+| `--google-source` | `AI_USAGE_GOOGLE_SOURCE` | `auto` | Google 使用量の取得元（`auto`: CLI → App フォールバック / `cli` / `app`） |
+| `--antigravity-daemon-dir` | `AI_USAGE_ANTIGRAVITY_DAEMON_DIR` | `~/.gemini/antigravity/daemon` | App ローカル API フォールバック用：Antigravity の `hub_*.json` があるディレクトリ |
+| `--antigravity-host` | `AI_USAGE_ANTIGRAVITY_HOST` | `127.0.0.1` | App ローカル API フォールバック用：Antigravity のローカル API のホスト |
+| `--locale` | `AI_USAGE_LOCALE` | `ja` | App ローカル API フォールバック用：Antigravity API に渡す locale |
 | `--include-email` / `--hide-email` | `AI_USAGE_INCLUDE_EMAIL` | 出さない | API が返すメールアドレスを出力に含めるか |
 | `--out`（build_app.py のみ） | `AI_USAGE_APP_OUT` | `~/.local/share/goose/apps/ai-usage-dashboard.html` | Apps 用 HTML の出力先 |
 
@@ -96,8 +98,8 @@ python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
 - `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP からの直接取得や CLI `--print` / `--check-auth` は別プロセスであり、追加の API リクエストを発生させます。
 - `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。各サービスの取得成否は `ai_usage_provider_up` を確認してください。
 - OTLP Push は **未実装** です。`--otlp-endpoint` を指定すると起動エラーになります。OTLP が必要なら既存の Prometheus 対応 Collector で `/metrics` を収集・転送できます。
-- ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は Antigravity を起動してログインしてください。ログイン操作やトークン更新は本プログラムが代行しません。
+- ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は `agy` でログインしてください（`agy` が使えない場合は Antigravity アプリを起動してログインするとローカル API にフォールバックします）。ログイン操作やトークン更新は本プログラムが代行しません。
 
 取得処理の例外はログに記録し、次の周期に再試行します。ワーカーが停止または長時間ハングした場合、プロセスを終了します。LaunchAgent の `KeepAlive` などのプロセス監視と併用してください。
 
-macOS の LaunchAgent の例は `examples/exporter.launchd.plist.template` を参照してください。ログイン中のユーザーセッションで実行されるため、ログアウト中や Mac のスリープ中は更新されません。LAN アクセスには macOS のファイアウォール設定も確認してください。
+macOS の LaunchAgent の例は `examples/exporter.launchd.plist.template` を参照してください。Nix や Homebrew 等で `agy` が LaunchAgent の既定 `PATH` 外にある場合は、`--agy-bin` または環境変数 `AI_USAGE_AGY_BIN` にフルパスを指定してください。ログイン中のユーザーセッションで実行されるため、ログアウト中や Mac のスリープ中は更新されません。LAN アクセスには macOS のファイアウォール設定も確認してください。

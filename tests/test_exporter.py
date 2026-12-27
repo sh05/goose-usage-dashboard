@@ -87,6 +87,46 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(snapshot.call_count, 3)
             snapshot.assert_called_with(force=True)
 
+    def test_google_cli_snapshot_metrics_and_sanitization(self):
+        data = {
+            'generatedAt': '2026-12-28T00:00:00Z',
+            'providers': [
+                {
+                    'id': 'google',
+                    'name': 'Google AI Pro',
+                    'status': 'ok',
+                    'plan': None,
+                    'account': None,
+                    'fetchedAt': '2026-12-28T00:00:00Z',
+                    'source': 'Antigravity CLI (agy)',
+                    'limitReached': False,
+                    'windows': [
+                        {'label': 'Gemini Models · 5時間', 'usedPercent': 7.5, 'resetsAt': '2026-12-28T05:00:00Z', 'windowSeconds': 18000, 'primary': True},
+                        {'label': 'Claude and GPT models · 5時間', 'usedPercent': 0.0, 'resetsAt': None, 'windowSeconds': 18000, 'primary': True},
+                        {'label': 'Unknown · 週間', 'usedPercent': None, 'resetsAt': None, 'windowSeconds': 604800, 'primary': False},
+                    ],
+                }
+            ],
+        }
+        cleaned = exporter.sanitize(data)
+        self.assertIsNone(cleaned['providers'][0]['plan'])
+        self.assertIsNone(cleaned['providers'][0]['account'])
+        text = exporter.metrics(cleaned, 1, 2, 0)
+        self.assertIn('ai_usage_provider_up{provider="google"} 1', text)
+        self.assertIn('ai_usage_window_used_percent{provider="google",window="Gemini Models · 5時間",primary="true",stale="false"} 7.5', text)
+        self.assertIn('ai_usage_window_used_percent{provider="google",window="Claude and GPT models · 5時間",primary="true",stale="false"} 0', text)
+        self.assertNotIn('window="Claude and GPT models · 5時間",primary="true",stale="false"} 0\nai_usage_window_reset', text)
+        self.assertNotIn('ai_usage_window_reset_timestamp_seconds{provider="google",window="Claude and GPT models · 5時間"', text)
+        self.assertNotIn('ai_usage_window_used_percent{provider="google",window="Unknown · 週間"', text)
+        self.assertNotIn('ai_usage_window_reset_timestamp_seconds{provider="google",window="Unknown · 週間"', text)
+
+        failed = exporter.sanitize({
+            'generatedAt': '2026-12-28T00:00:00Z',
+            'providers': [{'id': 'google', 'status': 'auth', 'error': 'raw-secret-stderr', 'windows': []}],
+        })
+        self.assertEqual(failed['providers'][0]['loginCommand'], 'agy')
+        self.assertNotIn('raw-secret-stderr', json.dumps(failed))
+
 
 class EndpointTests(unittest.TestCase):
     def test_endpoints_use_cached_data_without_upstream(self):

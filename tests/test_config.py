@@ -20,6 +20,8 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.providers, ["chatgpt", "claude", "google"])
         self.assertFalse(cfg.include_email)
         self.assertEqual(cfg.antigravity_host, "127.0.0.1")
+        self.assertEqual(cfg.agy_bin, "agy")
+        self.assertEqual(cfg.google_source, "auto")
 
     def test_env_then_args_precedence(self):
         env = {"AI_USAGE_PROVIDERS": "claude", "AI_USAGE_HTTP_TIMEOUT": "3",
@@ -28,6 +30,22 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(cfg.providers, ["claude"])
         self.assertEqual(cfg.http_timeout, 3.0)
         self.assertEqual(cfg.claude_usage_url, "https://example.invalid/arg")
+
+    def test_google_cli_options_env_and_args(self):
+        env = {"AI_USAGE_AGY_BIN": "~/bin/env-agy", "AI_USAGE_GOOGLE_SOURCE": "CLI"}
+        cfg = self.parse([], env)
+        self.assertEqual(cfg.agy_bin, str(Path.home() / "bin/env-agy"))
+        self.assertEqual(cfg.google_source, "cli")
+
+        cfg = self.parse(["--agy-bin", "~/bin/arg-agy", "--google-source", "APP"], env)
+        self.assertEqual(cfg.agy_bin, str(Path.home() / "bin/arg-agy"))
+        self.assertEqual(cfg.google_source, "app")
+
+    def test_google_cli_options_validation(self):
+        with self.assertRaises(ValueError):
+            self.parse(["--google-source", "invalid"])
+        with self.assertRaises(ValueError):
+            self.parse(["--agy-bin", "   "])
 
     def test_paths_expand_user(self):
         cfg = self.parse(["--cache-dir", "~/x"])
@@ -74,6 +92,13 @@ class QuotaSummaryTest(unittest.TestCase):
         self.assertAlmostEqual(wins[0]["usedPercent"], 75.0)
         self.assertTrue(wins[0]["primary"])
         self.assertEqual(wins[1]["usedPercent"], 100.0)
+
+    def test_epoch_zero_reset_time_normalized_to_none(self):
+        summary = {"response": {"groups": [{"displayName": "G", "buckets": [
+            {"window": "5h", "remainingFraction": 1, "resetTime": "1970-01-01T00:00:00Z"},
+        ]}]}}
+        wins = server.quota_summary_windows(summary)
+        self.assertIsNone(wins[0]["resetsAt"])
 
 
 if __name__ == "__main__":

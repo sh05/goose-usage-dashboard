@@ -11,6 +11,9 @@
     <string>--app-file</string><string>HOME_DIR/.local/share/goose/apps/ai-usage-dashboard.html</string>
     <string>--prom-file</string><string>HOME_DIR/.cache/goose-usage-dashboard/usage.prom</string>
     <string>--json-file</string><string>HOME_DIR/.cache/goose-usage-dashboard/usage.json</string>
+    <!-- LaunchAgent の PATH に agy が含まれない場合（Nix / Homebrew 等）はフルパスを指定する。例:
+    <string>--agy-bin</string><string>/etc/profiles/per-user/USER/bin/agy</string>
+    -->
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

@@ -9,7 +9,8 @@ ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の 5 時間ウィンド�
               トークン: ~/.config/goose/chatgpt_codex/tokens.json または $CODEX_HOME/auth.json
   * Claude  : https://api.anthropic.com/api/oauth/usage
               トークン: macOS キーチェーン "Claude Code-credentials" または ~/.claude/.credentials.json
-  * Google  : 起動中の Antigravity language_server のローカル API (GetUserStatus)
+  * Google  : 公式 Antigravity CLI (agy usage --json / agy -p "/usage" --output-format json)
+              失敗時は起動中の Antigravity language_server ローカル API にフォールバック
 
 トークンのリフレッシュは行わない（リフレッシュトークンのローテーションで
 各 CLI のログイン状態を壊さないため）。期限切れの場合は再ログインを促す。
@@ -18,8 +19,10 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -40,6 +43,7 @@ HOME = Path.home()
 UA = "goose-usage-dashboard/" + SERVER_VERSION
 ENV_PREFIX = "AI_USAGE_"
 ALL_PROVIDERS = ("chatgpt", "claude", "google")
+GOOGLE_SOURCES = ("auto", "cli", "app")
 
 
 @dataclass
@@ -57,6 +61,8 @@ class Config:
     claude_usage_url: str = "https://api.anthropic.com/api/oauth/usage"
     claude_keychain_service: str = "Claude Code-credentials"
     claude_credentials_file: Path = HOME / ".claude/.credentials.json"
+    agy_bin: str = "agy"
+    google_source: str = "auto"
     antigravity_daemon_dir: Path = HOME / ".gemini/antigravity/daemon"
     antigravity_host: str = "127.0.0.1"
     locale: str = "ja"
@@ -70,7 +76,7 @@ class Config:
 CONFIG_OPTIONS = [
     ("providers", "--providers", "list", "取得するサービス（カンマ区切り。chatgpt,claude,google）"),
     ("cache_dir", "--cache-dir", "path", "前回成功値のキャッシュを置くディレクトリ"),
-    ("http_timeout", "--http-timeout", "float", "HTTP のタイムアウト（秒）"),
+    ("http_timeout", "--http-timeout", "float", "HTTP・CLI 実行のタイムアウト（秒）"),
     ("min_fetch_interval", "--min-fetch-interval", "float", "この秒数以内の再取得はキャッシュを返す"),
     ("chatgpt_usage_url", "--chatgpt-usage-url", "str", "ChatGPT (Codex) の使用量 API の URL"),
     ("goose_chatgpt_tokens", "--goose-chatgpt-tokens", "path", "goose の ChatGPT トークンファイル"),
@@ -78,6 +84,8 @@ CONFIG_OPTIONS = [
     ("claude_usage_url", "--claude-usage-url", "str", "Claude の使用量 API の URL"),
     ("claude_keychain_service", "--claude-keychain-service", "str", "Claude Code の認証情報を探す macOS キーチェーンのサービス名"),
     ("claude_credentials_file", "--claude-credentials-file", "path", "キーチェーンにない場合に読む Claude の認証情報ファイル"),
+    ("agy_bin", "--agy-bin", "bin", "Antigravity CLI (agy) のコマンド名またはフルパス"),
+    ("google_source", "--google-source", "google_source", "Google 使用量の取得元（auto, cli, app）"),
     ("antigravity_daemon_dir", "--antigravity-daemon-dir", "path", "Antigravity の hub_*.json があるディレクトリ"),
     ("antigravity_host", "--antigravity-host", "str", "Antigravity のローカル API のホスト"),
     ("locale", "--locale", "str", "Antigravity API に渡す locale"),
@@ -93,6 +101,16 @@ def _convert(kind: str, raw):
         return items
     if kind == "path":
         return Path(str(raw)).expanduser()
+    if kind == "bin":
+        val = str(raw).strip()
+        if not val:
+            raise ValueError("コマンドパスが空です")
+        return os.path.expanduser(val)
+    if kind == "google_source":
+        val = str(raw).strip().lower()
+        if val not in GOOGLE_SOURCES:
+            raise ValueError(f"未知の google_source です: {val}（利用可能: {', '.join(GOOGLE_SOURCES)}）")
+        return val
     if kind == "float":
         return float(raw)
     return str(raw)
@@ -139,6 +157,8 @@ def config_from_args(args, environ=None) -> Config:
 
 
 CFG = Config()
+_agy_cache_lock = threading.Lock()
+_agy_prompt_fallback_cache: set[tuple[str, int | None]] = set()
 
 
 def configure(cfg: Config) -> None:
@@ -146,6 +166,8 @@ def configure(cfg: Config) -> None:
     global CFG, _mem_cache
     CFG = cfg
     _mem_cache = {}
+    with _agy_cache_lock:
+        _agy_prompt_fallback_cache.clear()
 
 
 def log(*a):
@@ -173,6 +195,12 @@ def parse_iso(s: str | None) -> float | None:
         return datetime.fromisoformat(s).timestamp()
     except Exception:
         return None
+
+
+def parse_reset_time(s: str | None) -> float | None:
+    """リセット時刻を Unix 秒へ変換する。epoch 0 以下（未使用枠の 1970-01-01T00:00:00Z）は None に正規化する。"""
+    ts = parse_iso(s)
+    return ts if ts is not None and ts > 0 else None
 
 
 def jwt_exp(token: str) -> float | None:
@@ -207,10 +235,10 @@ AUTH_GUIDES = {
         ],
     },
     "google": {
-        "loginCommand": "open -a Antigravity",
+        "loginCommand": "agy",
         "steps": [
-            "Antigravity アプリを起動し、Google アカウントでログインした状態にしてください。",
-            "起動済みの場合は数秒待ってから再取得してください（ローカル API を自動検出します）。",
+            "ターミナルで `agy` を起動して Google アカウントでログインしてください（Antigravity アプリを起動していなくても取得できます）。",
+            "`agy` が使えない場合は、Antigravity アプリを起動して Google アカウントでログインした状態にしてください（ローカル API へ自動フォールバックします）。",
         ],
     },
 }
@@ -439,12 +467,238 @@ def quota_summary_windows(summary: dict) -> list:
             kind, sec = QUOTA_WINDOWS.get(
                 b.get("window"), (b.get("displayName") or b.get("window") or "?", None))
             rem = float(b.get("remainingFraction") or 0)  # フィールド省略 = 0 (proto3)
-            wins.append(window(f"{group} · {kind}", (1 - rem) * 100, parse_iso(b.get("resetTime")), sec, sec == 18000))
-    wins.sort(key=lambda w: (not w["primary"], -w["usedPercent"], w["label"]))
+            wins.append(window(f"{group} · {kind}", (1 - rem) * 100, parse_reset_time(b.get("resetTime")), sec, sec == 18000))
+    wins.sort(key=lambda w: (not w["primary"], w["usedPercent"] is None, -(w["usedPercent"] or 0.0), w["label"]))
     return wins
 
 
-def fetch_google():
+_AGY_AUTH_KEYWORDS = (
+    "not logged in",
+    "login",
+    "sign in",
+    "signin",
+    "authenticate",
+    "authentication",
+    "unauthorized",
+    "unauthenticated",
+    "credential",
+    "token expired",
+    "oauth",
+    "api key",
+    "gemini_api_key",
+)
+
+_AGY_UNSUPPORTED_KEYWORDS = (
+    "unexpected argument",
+    "unknown command",
+    "unknown subcommand",
+    "unrecognized",
+    "invalid choice",
+    "no such command",
+    "unknown flag",
+)
+
+
+def _is_agy_auth_error(text: str) -> bool:
+    msg = (text or "").lower()
+    return any(k in msg for k in _AGY_AUTH_KEYWORDS)
+
+
+def _is_agy_usage_unsupported(returncode: int, stdout: str, stderr: str) -> bool:
+    if returncode == 0:
+        return False
+    msg = f"{stderr}\n{stdout}".lower()
+    if _is_agy_auth_error(msg):
+        return False
+    return any(k in msg for k in _AGY_UNSUPPORTED_KEYWORDS) and ("usage" in msg or "--json" in msg)
+
+
+def _parse_json_output(stdout: str) -> dict | None:
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and any(
+            k in parsed for k in ("command", "groups", "data", "response", "status")
+        ):
+            return parsed
+    return None
+
+
+def _extract_agy_groups(payload: dict) -> list | None:
+    for candidate in (
+        ((payload.get("command") or {}).get("data") or {}).get("groups")
+        if isinstance(payload.get("command"), dict) and isinstance((payload.get("command") or {}).get("data"), dict)
+        else None,
+        (payload.get("data") or {}).get("groups") if isinstance(payload.get("data"), dict) else None,
+        (payload.get("response") or {}).get("groups") if isinstance(payload.get("response"), dict) else None,
+        payload.get("groups"),
+    ):
+        if isinstance(candidate, list):
+            return candidate
+    return None
+
+
+def agy_usage_windows(payload: dict) -> list:
+    """`agy usage --json` / `agy -p "/usage" --output-format json` の応答を表示用の枠に変換する。"""
+    if not isinstance(payload, dict):
+        raise FetchError("Antigravity CLI (agy) の出力形式が不正です。", "error")
+    status = payload.get("status")
+    if status is not None and str(status).upper() not in ("SUCCESS", "OK"):
+        diag = " ".join(str(payload.get(k) or "") for k in ("error", "message", "response"))
+        if _is_agy_auth_error(diag):
+            raise FetchError(
+                "Antigravity CLI (agy) の認証が必要です。`agy` でログインしてください。",
+                "auth",
+                hint=auth_guide_text("google"),
+            )
+        raise FetchError("Antigravity CLI (agy) から使用量を取得できませんでした。", "error")
+
+    groups = _extract_agy_groups(payload)
+    if not groups:
+        raise FetchError("Antigravity CLI (agy) から使用量データが得られませんでした。", "error")
+
+    wins = []
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        group = g.get("name") or g.get("displayName") or g.get("display_name") or "?"
+        for b in g.get("buckets") or []:
+            if not isinstance(b, dict):
+                continue
+            win_key = b.get("window")
+            kind, sec = QUOTA_WINDOWS.get(
+                win_key,
+                (b.get("name") or b.get("displayName") or b.get("display_name") or win_key or "?", None),
+            )
+            raw_rem = b.get("remaining_fraction") if b.get("remaining_fraction") is not None else b.get("remainingFraction")
+            used_pct = None
+            if raw_rem is not None and not isinstance(raw_rem, bool):
+                try:
+                    rem = float(raw_rem)
+                except (TypeError, ValueError):
+                    rem = math.nan
+                if math.isfinite(rem):
+                    used_pct = (1.0 - rem) * 100.0
+            reset_ts = parse_reset_time(b.get("reset_time") or b.get("resetTime"))
+            wins.append(window(f"{group} · {kind}", used_pct, reset_ts, sec, sec == 18000))
+
+    if not wins:
+        raise FetchError("Antigravity CLI (agy) から使用量データが得られませんでした。", "error")
+
+    wins.sort(key=lambda w: (not w["primary"], w["usedPercent"] is None, -(w["usedPercent"] or 0.0), w["label"]))
+    return wins
+
+
+def _agy_bin_cache_key(bin_path: str) -> tuple[str, int | None]:
+    resolved = os.path.realpath(shutil.which(bin_path) or bin_path)
+    try:
+        return (resolved, os.stat(resolved).st_mtime_ns)
+    except OSError:
+        return (resolved, None)
+
+
+def _run_agy_json(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [CFG.agy_bin, *args],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=CFG.http_timeout,
+    )
+
+
+def fetch_google_cli() -> dict:
+    cache_key = _agy_bin_cache_key(CFG.agy_bin)
+    with _agy_cache_lock:
+        use_prompt_only = cache_key in _agy_prompt_fallback_cache
+    commands = (
+        [["-p", "/usage", "--output-format", "json"]]
+        if use_prompt_only
+        else [["usage", "--json"], ["-p", "/usage", "--output-format", "json"]]
+    )
+
+    proc = None
+    for cmd in commands:
+        try:
+            proc = _run_agy_json(cmd)
+        except (FileNotFoundError, PermissionError):
+            raise FetchError(
+                "Antigravity CLI (agy) が見つかりません。",
+                "offline",
+                hint=auth_guide_text("google"),
+            )
+        except subprocess.TimeoutExpired:
+            raise FetchError(
+                "Antigravity CLI (agy) の実行がタイムアウトしました。",
+                "offline",
+                hint=auth_guide_text("google"),
+            )
+        except OSError:
+            raise FetchError(
+                "Antigravity CLI (agy) を起動できませんでした。",
+                "offline",
+                hint=auth_guide_text("google"),
+            )
+
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        if proc.returncode == 0:
+            break
+
+        if cmd == ["usage", "--json"] and _is_agy_usage_unsupported(proc.returncode, stdout, stderr):
+            with _agy_cache_lock:
+                _agy_prompt_fallback_cache.add(cache_key)
+            continue
+
+        if _is_agy_auth_error(f"{stderr}\n{stdout}"):
+            raise FetchError(
+                "Antigravity CLI (agy) の認証が必要です。`agy` でログインしてください。",
+                "auth",
+                hint=auth_guide_text("google"),
+            )
+        err_payload = _parse_json_output(stdout)
+        if err_payload is not None:
+            agy_usage_windows(err_payload)
+        raise FetchError("Antigravity CLI (agy) の実行に失敗しました。", "error")
+
+    assert proc is not None
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    payload = _parse_json_output(stdout)
+    if payload is None:
+        if _is_agy_auth_error(f"{stderr}\n{stdout}"):
+            raise FetchError(
+                "Antigravity CLI (agy) の認証が必要です。`agy` でログインしてください。",
+                "auth",
+                hint=auth_guide_text("google"),
+            )
+        raise FetchError("Antigravity CLI (agy) の出力を解釈できませんでした。", "error")
+
+    wins = agy_usage_windows(payload)
+    return {
+        "plan": None,
+        "account": None,
+        "limitReached": any((w["usedPercent"] or 0) >= 100 for w in wins),
+        "windows": wins,
+        "source": "Antigravity CLI (agy)",
+    }
+
+
+def fetch_google_app():
     servers = antigravity_servers()
     if not servers:
         raise FetchError(
@@ -495,7 +749,7 @@ def fetch_google():
             return {
                 "plan": plan or tier or None,
                 "account": us.get("email"),
-                "limitReached": any(w["usedPercent"] >= 100 for w in wins),
+                "limitReached": any((w["usedPercent"] or 0) >= 100 for w in wins),
                 "windows": wins,
                 "source": "Antigravity ローカル API",
             }
@@ -527,7 +781,7 @@ def fetch_google():
         fam = re.sub(r"\s*\((High|Medium|Low|Thinking|Fast)\)\s*$", "", label, flags=re.I)
         rem = q.get("remainingFraction")
         rem = 0.0 if rem is None else float(rem)  # フィールド省略 = 0 (proto3)
-        reset = parse_iso(q.get("resetTime"))
+        reset = parse_reset_time(q.get("resetTime"))
         g = groups.setdefault(fam, {"remaining": 1.0, "reset": reset})
         if rem < g["remaining"]:
             g["remaining"] = rem
@@ -553,6 +807,46 @@ def fetch_google():
         "perModel": True,
         "source": "Antigravity ローカル API",
     }
+
+
+def _combine_google_errors(cli_err: FetchError, app_err: FetchError) -> FetchError:
+    if "auth" in (cli_err.kind, app_err.kind):
+        return FetchError(
+            "Antigravity (agy CLI / App) の認証が必要です。`agy` でログインするか、Antigravity アプリを起動してログインしてください。",
+            "auth",
+            hint=auth_guide_text("google"),
+        )
+    if cli_err.kind == "offline" and app_err.kind == "offline":
+        return FetchError(
+            "Antigravity CLI (agy) が利用できず、Antigravity アプリも起動していません。`agy` を導入してログインするか、Antigravity アプリを起動してください。",
+            "offline",
+            hint=auth_guide_text("google"),
+        )
+    if "rate_limit" in (cli_err.kind, app_err.kind):
+        return FetchError(
+            "Antigravity の使用量取得がレート制限中です。しばらく待って再取得してください。",
+            "rate_limit",
+        )
+    return FetchError(
+        f"{cli_err}（Antigravity アプリへのフォールバックにも失敗しました）",
+        "error",
+        hint=auth_guide_text("google"),
+    )
+
+
+def fetch_google():
+    if CFG.google_source == "cli":
+        return fetch_google_cli()
+    if CFG.google_source == "app":
+        return fetch_google_app()
+    try:
+        return fetch_google_cli()
+    except FetchError as cli_err:
+        log("agy CLI failed, falling back to Antigravity App RPC:", cli_err.kind)
+        try:
+            return fetch_google_app()
+        except FetchError as app_err:
+            raise _combine_google_errors(cli_err, app_err) from app_err
 
 
 # --------------------------------------------------------------------------- 集約
@@ -775,7 +1069,9 @@ def summary_text(d: dict) -> str:
         multi = p.get("perModel") or len(prim) > 1
         for w in prim[:4]:
             label = f"{p['name']} / {w['label']}" if multi else p["name"]
-            lines.append(f"- {label}: {w['usedPercent']:.0f}% 使用, リセット {w['resetsAt']}")
+            pct = "不明" if w.get("usedPercent") is None else f"{w['usedPercent']:.0f}% 使用"
+            reset = f", リセット {w['resetsAt']}" if w.get("resetsAt") else ""
+            lines.append(f"- {label}: {pct}{reset}")
     return "\n".join(lines)
 
 

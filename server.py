@@ -1095,7 +1095,7 @@ def fetch_with_pause(pid: str, fn) -> FetchResult:
 
 def _is_fresh(p) -> bool:
     """前回の成功から min_fetch_interval 以内なら True。時計が戻って未来の時刻になった値は使わない。"""
-    if not p or p.get("status") != "ok" or not isinstance(p.get("windows"), list):
+    if p.get("status") != "ok" or not isinstance(p.get("windows"), list):
         return False
     fetched = parse_iso(p.get("fetchedAt"))
     return fetched is not None and 0 <= now_ts() - fetched < CFG.min_fetch_interval
@@ -1115,7 +1115,7 @@ def snapshot(force: bool = False) -> Snapshot:
             pid, name, fn = item
             if not force:
                 for cached in (prev.get(pid), mem.get(pid)):
-                    if _is_fresh(cached):
+                    if cached and _is_fresh(cached):
                         return cached
             res: ProviderResult = {"id": pid, "name": name, "status": "ok", "fetchedAt": iso(now_ts())}
             try:

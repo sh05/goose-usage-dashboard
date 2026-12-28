@@ -51,6 +51,7 @@ GOOGLE_SOURCES = ("auto", "cli", "app")
 HTTP_RETRY_DELAYS = (1.0, 2.0)  # 秒。一時的なエラーのとき、この間隔で再試行する
 HTTP_RETRY_STATUSES = (502, 503, 504)  # 429 は再試行すると制限が長引くため含めない
 RATE_LIMIT_PAUSES = (240.0, 480.0, 900.0)  # 秒。429 が続くとき、次の取得まで空ける時間
+SNAPSHOT_REUSE = 30.0  # 秒。失敗を含む直前の結果をそのまま返す時間。失敗したサービスはこの後に取り直す
 RATE_LIMIT_PAUSE_MAX = 3600.0  # Retry-After がこれより長くても、ここで打ち切る
 
 
@@ -124,7 +125,7 @@ class Config:
     providers: list = field(default_factory=lambda: list(ALL_PROVIDERS))
     cache_dir: Path = HOME / ".cache" / "goose-usage-dashboard"
     http_timeout: float = 15.0
-    min_fetch_interval: float = 30.0  # 秒。これより短い間隔の再取得はキャッシュを返す
+    min_fetch_interval: float = 300.0  # 秒。前回の成功からこの時間が過ぎるまで、上流に問い合わせずキャッシュを返す
     include_email: bool = False  # 既定ではメールアドレスを出力しない
     chatgpt_usage_url: str = "https://chatgpt.com/backend-api/wham/usage"
     goose_chatgpt_tokens: Path = HOME / ".config/goose/chatgpt_codex/tokens.json"
@@ -148,7 +149,7 @@ CONFIG_OPTIONS = [
     ("providers", "--providers", "list", "取得するサービス（カンマ区切り。chatgpt,claude,google）"),
     ("cache_dir", "--cache-dir", "path", "前回成功値のキャッシュを置くディレクトリ"),
     ("http_timeout", "--http-timeout", "float", "HTTP・CLI 実行のタイムアウト（秒）"),
-    ("min_fetch_interval", "--min-fetch-interval", "float", "この秒数以内の再取得はキャッシュを返す"),
+    ("min_fetch_interval", "--min-fetch-interval", "float", "前回の成功からこの秒数以内はキャッシュを返す"),
     ("chatgpt_usage_url", "--chatgpt-usage-url", "str", "ChatGPT (Codex) の使用量 API の URL"),
     ("goose_chatgpt_tokens", "--goose-chatgpt-tokens", "path", "goose の ChatGPT トークンファイル"),
     ("codex_home", "--codex-home", "path", "Codex CLI のホーム（auth.json を探す）"),
@@ -1092,15 +1093,30 @@ def fetch_with_pause(pid: str, fn) -> FetchResult:
     return result
 
 
+def _is_fresh(p) -> bool:
+    """前回の成功から min_fetch_interval 以内なら True。時計が戻って未来の時刻になった値は使わない。"""
+    if not p or p.get("status") != "ok" or not isinstance(p.get("windows"), list):
+        return False
+    fetched = parse_iso(p.get("fetchedAt"))
+    return fetched is not None and 0 <= now_ts() - fetched < CFG.min_fetch_interval
+
+
 def snapshot(force: bool = False) -> Snapshot:
+    """全サービスの使用量を返す。force でなければ、exporter など別プロセスが取得した新しい値も使い回す。"""
     global _mem_cache
     with _lock:
-        if not force and _mem_cache and now_ts() - _mem_cache.get("_ts", 0) < CFG.min_fetch_interval:
+        if not force and _mem_cache and now_ts() - _mem_cache.get("_ts", 0) < min(CFG.min_fetch_interval, SNAPSHOT_REUSE):
             return _mem_cache["data"]
         prev = {p["id"]: p for p in (load_disk_cache().get("providers") or [])}
+        # ディスクに書けないときも、このプロセスの成功値を使い回す
+        mem = {p["id"]: p for p in _mem_cache["data"]["providers"]} if _mem_cache else {}
 
         def run(item) -> ProviderResult:
             pid, name, fn = item
+            if not force:
+                for cached in (prev.get(pid), mem.get(pid)):
+                    if _is_fresh(cached):
+                        return cached
             res: ProviderResult = {"id": pid, "name": name, "status": "ok", "fetchedAt": iso(now_ts())}
             try:
                 return {**res, **fetch_with_pause(pid, fn)}
@@ -1293,7 +1309,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "force": {"type": "boolean", "description": "キャッシュ(30秒)を無視して再取得する"}
+                "force": {"type": "boolean", "description": "キャッシュ(5分)を無視して再取得する。レート制限を招くため、最新値が必要なときだけ使う"}
             },
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": True},

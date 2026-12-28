@@ -12,7 +12,7 @@
     <string>{{INSTALL_DIR}}/build_app.py</string>
     <!-- 必要なら設定を引数で渡す。例: <string>--providers</string><string>claude,chatgpt</string> -->
   </array>
-  <key>StartInterval</key><integer>120</integer>
+  <key>StartInterval</key><integer>300</integer>
   <key>RunAtLoad</key><true/>
   <key>ProcessType</key><string>Background</string>
   <key>StandardOutPath</key><string>{{LOG_FILE}}</string>

@@ -46,7 +46,7 @@ Apps のアプリは `apps` 拡張に紐づくため、`get_ai_usage` を直接�
 | `--providers` | `AI_USAGE_PROVIDERS` | `chatgpt,claude,google` | 取得するサービス（カンマ区切り。chatgpt,claude,google） |
 | `--cache-dir` | `AI_USAGE_CACHE_DIR` | `~/.cache/goose-usage-dashboard` | 前回成功値のキャッシュを置くディレクトリ |
 | `--http-timeout` | `AI_USAGE_HTTP_TIMEOUT` | `15.0` | HTTP・CLI 実行のタイムアウト（秒） |
-| `--min-fetch-interval` | `AI_USAGE_MIN_FETCH_INTERVAL` | `30.0` | この秒数以内の再取得はキャッシュを返す |
+| `--min-fetch-interval` | `AI_USAGE_MIN_FETCH_INTERVAL` | `300.0` | 前回の成功からこの秒数以内はキャッシュを返す（全サービス共通） |
 | `--chatgpt-usage-url` | `AI_USAGE_CHATGPT_USAGE_URL` | `https://chatgpt.com/backend-api/wham/usage` | ChatGPT (Codex) の使用量 API の URL |
 | `--goose-chatgpt-tokens` | `AI_USAGE_GOOSE_CHATGPT_TOKENS` | `~/.config/goose/chatgpt_codex/tokens.json` | goose の ChatGPT トークンファイル |
 | `--codex-home` | `AI_USAGE_CODEX_HOME` | `~/.codex` | Codex CLI のホーム（auth.json を探す） |
@@ -94,6 +94,8 @@ python3 -I server.py --check-auth
 
 ChatGPT と Claude の取得では、接続エラーと HTTP 502 / 503 / 504 を最大 2 回（1 秒後、2 秒後）再試行します。開始から `--http-timeout` 秒を過ぎる再試行はしません。429 と認証エラーは再試行しません。
 
+429 を避けるため、取得間隔は全サービス共通で 5 分です。exporter は `--interval`、それ以外は `--min-fetch-interval` で変えられます。
+
 429 が返ったサービスは、4 分、8 分、15 分と間隔を延ばして取得を休みます（`Retry-After` のほうが長ければそれに従い、最長 1 時間）。その間は前回値を表示し、取得に成功すると元の間隔に戻ります。この記録はプロセスごとなので、exporter や MCP サーバーを再起動すると消えます。
 
 ### Google だけ取得できない
@@ -138,7 +140,7 @@ python3 -I -m unittest discover -s tests   # ネットワークに出ない単�
 `exporter.py` はバックグラウンドで定期取得し、リクエストごとに上流 API を呼びません。Python 標準ライブラリだけで動作します。
 
 ```sh
-python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
+python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 300 \
   --app-file "$HOME/.local/share/goose/apps/ai-usage-dashboard.html" \
   --prom-file "$HOME/.cache/goose-usage-dashboard/usage.prom" \
   --json-file "$HOME/.cache/goose-usage-dashboard/usage.json"
@@ -147,7 +149,7 @@ python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
 - `/` ダッシュボード、`/metrics` Prometheus テキスト、`/usage.json` JSON、`/healthz` は取得ワーカーの生存・更新状態を確認（異常時 HTTP 503）。
 - `--host 0.0.0.0` で LAN の IPv4 インターフェースからアクセスできます。**認証・TLS はありません。LAN 内の接続可能な人は使用量を閲覧できます。信頼できるネットワークとファイアウォールで制限し、インターネットに公開しないでください。** 機微なネットワークでは localhost や認証付きプロキシを使用してください。localhost 以外で待ち受けると、起動時に警告をログへ出します。
 - メールアドレスは既定で非公開。`--email claude=you@example.com` のように表示用の値を指定すると、HTML と JSON に含まれ、LAN からも見えます。この引数は認証やアカウント選択には使いません。`--include-email` は API から得たアドレスも公開します。引数はプロセス一覧から見えることにも注意してください。
-- `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP からの直接取得や CLI `--print` / `--check-auth` は別プロセスであり、追加の API リクエストを発生させます。
+- `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP は、exporter が 5 分以内に取得した値があればそれを使い、上流には問い合わせません。`force` を付けた呼び出しと CLI の `--print` / `--check-auth` は、追加の API リクエストを発生させます。
 - `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。各サービスの取得成否は `ai_usage_provider_up` を確認してください。
 - OTLP Push は **未実装** です。`--otlp-endpoint` を指定すると起動エラーになります。OTLP が必要なら既存の Prometheus 対応 Collector で `/metrics` を収集・転送できます。
 - ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は `agy` でログインしてください（`agy` が使えない場合は Antigravity アプリを起動してログインするとローカル API にフォールバックします）。ログイン操作やトークン更新は本プログラムが代行しません。

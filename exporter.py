@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import ipaddress
 import json
 import math
 import os
@@ -238,6 +239,15 @@ def handler_for(exporter):
     return Handler
 
 
+def is_loopback(host):
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description='Background AI usage HTTP and file exporter (no authentication; protect LAN access).')
     ap.add_argument('--host', default='127.0.0.1', help='Bind address; use 0.0.0.0 for LAN access')
@@ -262,6 +272,9 @@ def main(argv=None):
         ap.error(str(exc))
     exporter = Exporter(args.interval, overrides, cfg.include_email, args.prom_file, args.json_file, args.app_file)
     httpd = ThreadingHTTPServer((args.host, args.port), handler_for(exporter))
+    if not is_loopback(args.host):
+        safe_log(f'usage exporter: WARNING: listening on {args.host or "all interfaces"}:{args.port} without authentication or TLS. '
+                 'Anyone who can reach this port can read your AI usage. Never expose it to the internet.')
     worker = threading.Thread(target=exporter.run, daemon=True)
     exporter.worker = worker
     worker.start()

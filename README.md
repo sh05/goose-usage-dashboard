@@ -69,7 +69,57 @@ python3 -I server.py --print --providers claude,chatgpt --cache-dir /tmp/usage-c
 
 # 環境変数で渡す
 AI_USAGE_PROVIDERS=google AI_USAGE_ANTIGRAVITY_HOST=127.0.0.1 python3 -I server.py --print
+
+# agy が PATH にない環境で、Google は CLI だけを使う（Antigravity アプリへフォールバックしない）
+python3 -I server.py --print --providers google --google-source cli --agy-bin /path/to/agy
+
+# 回線が遅いとき
+python3 -I server.py --print --http-timeout 30
 ```
+
+## トラブルシューティング
+
+まず認証状態を確認します。サービスごとに、状態・エラー・ログイン手順が表示されます。
+
+```sh
+python3 -I server.py --check-auth
+```
+
+| 表示（JSON の `status`） | 意味 | 対処 |
+|---|---|---|
+| 要ログイン（`auth`） | 未ログイン、またはトークンの期限切れ | ChatGPT は `codex login`、Claude は `claude` を起動、Google は `agy` を起動してログイン |
+| 未起動/オフライン（`offline`） | 接続できない、タイムアウト、`agy` が見つからない | ネットワークを確認する。Google は下の「Google だけ取得できない」を参照 |
+| レート制限（`rate_limit`） | 使用量 API の呼び出しすぎ（HTTP 429）。サービス自体の利用上限とは限らない | しばらく待つ。exporter の `--interval` を長くし、`build_app.py` の定期実行と併用しない |
+| エラー（`error`）で「応答の形式が想定と異なります」 | 非公開 API の仕様が変わった可能性がある | リポジトリを更新する。直らなければ Issue で知らせる（トークンやメールアドレスは貼らない） |
+
+ChatGPT と Claude の取得では、接続エラーと HTTP 502 / 503 / 504 を最大 2 回（1 秒後、2 秒後）再試行します。開始から `--http-timeout` 秒を過ぎる再試行はしません。429 と認証エラーは再試行しません。
+
+### Google だけ取得できない
+
+1. `agy usage --json`（古い版では `agy -p "/usage" --output-format json`）を端末で実行し、JSON が返るか確認します。
+2. 端末では動くのに goose や LaunchAgent から取得できない場合は、`PATH` の違いが原因です。`command -v agy` で調べたフルパスを `--agy-bin` か `AI_USAGE_AGY_BIN` に指定します。
+3. `agy` を使わない場合は、Antigravity アプリを起動してログインします。`~/.gemini/antigravity/daemon/` に `hub_*.json` があるかも確認してください。場所が違う場合は `--antigravity-daemon-dir` で指定します。
+
+### 古い値が表示される
+
+取得に失敗している間は、前回成功した値を「過去の値」として表示します。`--check-auth` で原因を確認してください。前回値ごと消すには、キャッシュを削除します。
+
+```sh
+rm ~/.cache/goose-usage-dashboard/last.json   # --cache-dir を変えている場合はその中の last.json
+```
+
+常駐 exporter は前回値をメモリにも持つため、削除後に再起動してください。
+
+### exporter が動いているか確認する
+
+```sh
+curl -i http://127.0.0.1:9477/healthz                         # 200 なら定期取得が動いている
+curl -s http://127.0.0.1:9477/metrics | grep provider_up      # サービスごとの取得成否（1 = 成功）
+tail ~/Library/Logs/ai-usage-exporter.log
+launchctl kickstart -k gui/$(id -u)/com.example.ai-usage-exporter   # 再起動。plist の Label に合わせる
+```
+
+`git pull` などでコードを更新したときも、exporter の再起動と、goose の新しいセッションが必要です（起動中のプロセスは古いコードのまま動きます）。
 
 ## 開発
 
@@ -93,7 +143,7 @@ python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
 ```
 
 - `/` ダッシュボード、`/metrics` Prometheus テキスト、`/usage.json` JSON、`/healthz` は取得ワーカーの生存・更新状態を確認（異常時 HTTP 503）。
-- `--host 0.0.0.0` で LAN の IPv4 インターフェースからアクセスできます。**認証・TLS はありません。LAN 内の接続可能な人は使用量を閲覧できます。信頼できるネットワークとファイアウォールで制限し、インターネットに公開しないでください。** 機微なネットワークでは localhost や認証付きプロキシを使用してください。
+- `--host 0.0.0.0` で LAN の IPv4 インターフェースからアクセスできます。**認証・TLS はありません。LAN 内の接続可能な人は使用量を閲覧できます。信頼できるネットワークとファイアウォールで制限し、インターネットに公開しないでください。** 機微なネットワークでは localhost や認証付きプロキシを使用してください。localhost 以外で待ち受けると、起動時に警告をログへ出します。
 - メールアドレスは既定で非公開。`--email claude=you@example.com` のように表示用の値を指定すると、HTML と JSON に含まれ、LAN からも見えます。この引数は認証やアカウント選択には使いません。`--include-email` は API から得たアドレスも公開します。引数はプロセス一覧から見えることにも注意してください。
 - `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP からの直接取得や CLI `--print` / `--check-auth` は別プロセスであり、追加の API リクエストを発生させます。
 - `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。各サービスの取得成否は `ai_usage_provider_up` を確認してください。

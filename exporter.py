@@ -13,6 +13,7 @@ import threading
 import time
 import sys
 import traceback
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -114,10 +115,13 @@ def atomic_write(path, content):
             os.unlink(tmp)
 
 
-def safe_log(message):
-    # Logging must never terminate the collection worker (e.g. closed stderr).
+def safe_log(event, level='info', exc=False, **fields):
+    """Write one JSON object per line. Logging must never terminate the worker (e.g. closed stderr)."""
     try:
-        print(message, file=sys.stderr, flush=True)
+        record = {'time': datetime.now(timezone.utc).isoformat(timespec='seconds'), 'level': level, 'event': event, **fields}
+        if exc:
+            record['traceback'] = traceback.format_exc()
+        print(json.dumps(record, ensure_ascii=False, default=str), file=sys.stderr, flush=True)
     except Exception:
         pass
 
@@ -133,6 +137,7 @@ class Exporter:
         self.worker = None
         self.last_cycle = 0
         self.started_at = time.time()
+        self.logged_status = {}
 
     def healthy(self):
         if self.worker is None or not self.worker.is_alive():
@@ -141,12 +146,24 @@ class Exporter:
             last = self.last_cycle
         return bool(last and time.time() - last <= max(300, self.interval * 3 + 180))
 
+    def log_status_changes(self, providers):
+        """Log a provider only when its status changes, so a long outage is not repeated every cycle."""
+        for p in providers:
+            pid, status = p.get('id'), p.get('status')
+            previous = self.logged_status.get(pid)
+            if status != previous:
+                self.logged_status[pid] = status
+                safe_log('provider_status', 'info' if status == 'ok' else 'warning', provider=pid,
+                         status=status, previous=previous, error=p.get('error'))
+
     def collect(self):
         now = time.time()
         with self.lock:
             self.last_attempt = now
         try:
-            data = sanitize(server.snapshot(force=True), self.overrides, self.include_email)
+            raw = server.snapshot(force=True)
+            self.log_status_changes(raw['providers'])
+            data = sanitize(raw, self.overrides, self.include_email)
             # Preserve in-memory successes even if the upstream disk cache is unavailable.
             with self.lock:
                 old = {p['id']: p for p in self.data['providers']}
@@ -164,7 +181,7 @@ class Exporter:
                     if p['status'] == 'ok':
                         p['stale'] = {k: copy.deepcopy(p[k]) for k in ('windows', 'plan', 'account', 'fetchedAt', 'perModel') if k in p}
                     p['status'] = 'error'
-            safe_log('usage exporter: collection failed\n' + traceback.format_exc())
+            safe_log('collection_failed', 'error', exc=True)
         data, prom = self.render()
         file_failed = False
         for path, content in ((self.prom_file, prom), (self.json_file, json.dumps(data, ensure_ascii=False, indent=2) + '\n'),
@@ -176,7 +193,7 @@ class Exporter:
                     content = server.render_dashboard_html(data, manifest=build_app.MANIFEST)
                 atomic_write(path, content)
             except Exception:
-                safe_log('usage exporter: file export failed\n' + traceback.format_exc())
+                safe_log('file_export_failed', 'error', exc=True, path=path)
                 file_failed = True
         if file_failed:
             raise RuntimeError('one or more file exports failed')
@@ -195,7 +212,7 @@ class Exporter:
             except Exception:
                 with self.lock:
                     self.failures += 1
-                safe_log('usage exporter: unexpected worker failure; retrying\n' + traceback.format_exc())
+                safe_log('worker_failure_retrying', 'error', exc=True)
             self.stop_event.wait(self.interval)
 
 
@@ -207,7 +224,7 @@ def watchdog(exporter):
         dead = not exporter.worker.is_alive()
         stuck = attempt > cycle and time.time() - attempt > max(600, exporter.interval * 3 + 180)
         if dead or stuck:
-            safe_log('usage exporter: collector stopped or stuck; exiting for supervisor restart')
+            safe_log('collector_stopped_or_stuck_exiting', 'error', worker_dead=dead)
             os._exit(1)
 
 
@@ -270,11 +287,12 @@ def main(argv=None):
         server.configure(cfg)
     except ValueError as exc:
         ap.error(str(exc))
+    server.log = lambda *a: safe_log('collector_message', message=' '.join(map(str, a)))
     exporter = Exporter(args.interval, overrides, cfg.include_email, args.prom_file, args.json_file, args.app_file)
     httpd = ThreadingHTTPServer((args.host, args.port), handler_for(exporter))
     if not is_loopback(args.host):
-        safe_log(f'usage exporter: WARNING: listening on {args.host or "all interfaces"}:{args.port} without authentication or TLS. '
-                 'Anyone who can reach this port can read your AI usage. Never expose it to the internet.')
+        safe_log('listening_without_auth', 'warning', host=args.host, port=args.port,
+                 message='No authentication or TLS. Anyone who can reach this port can read your AI usage. Never expose it to the internet.')
     worker = threading.Thread(target=exporter.run, daemon=True)
     exporter.worker = worker
     worker.start()

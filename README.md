@@ -94,6 +94,8 @@ python3 -I server.py --check-auth
 
 ChatGPT と Claude の取得では、接続エラーと HTTP 502 / 503 / 504 を最大 2 回（1 秒後、2 秒後）再試行します。開始から `--http-timeout` 秒を過ぎる再試行はしません。429 と認証エラーは再試行しません。
 
+429 が返ったサービスは、4 分、8 分、15 分と間隔を延ばして取得を休みます（`Retry-After` のほうが長ければそれに従い、最長 1 時間）。その間は前回値を表示し、取得に成功すると元の間隔に戻ります。この記録はプロセスごとなので、exporter や MCP サーバーを再起動すると消えます。
+
 ### Google だけ取得できない
 
 1. `agy usage --json`（古い版では `agy -p "/usage" --output-format json`）を端末で実行し、JSON が返るか確認します。
@@ -115,7 +117,7 @@ rm ~/.cache/goose-usage-dashboard/last.json   # --cache-dir を変えている�
 ```sh
 curl -i http://127.0.0.1:9477/healthz                         # 200 なら定期取得が動いている
 curl -s http://127.0.0.1:9477/metrics | grep provider_up      # サービスごとの取得成否（1 = 成功）
-tail ~/Library/Logs/ai-usage-exporter.log
+tail ~/Library/Logs/ai-usage-exporter.log                     # 1 行 1 件の JSON
 launchctl kickstart -k gui/$(id -u)/com.example.ai-usage-exporter   # 再起動。plist の Label に合わせる
 ```
 
@@ -149,6 +151,8 @@ python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 120 \
 - `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。各サービスの取得成否は `ai_usage_provider_up` を確認してください。
 - OTLP Push は **未実装** です。`--otlp-endpoint` を指定すると起動エラーになります。OTLP が必要なら既存の Prometheus 対応 Collector で `/metrics` を収集・転送できます。
 - ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は `agy` でログインしてください（`agy` が使えない場合は Antigravity アプリを起動してログインするとローカル API にフォールバックします）。ログイン操作やトークン更新は本プログラムが代行しません。
+
+ログは 1 行 1 件の JSON で標準エラーに出ます（`time`、`level`、`event` など）。サービスの取得状態は、変わったときだけ `provider_status` として記録します。
 
 取得処理の例外はログに記録し、次の周期に再試行します。ワーカーが停止または長時間ハングした場合、プロセスを終了します。LaunchAgent の `KeepAlive` などのプロセス監視と併用してください。
 

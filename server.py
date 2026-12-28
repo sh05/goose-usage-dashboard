@@ -18,11 +18,13 @@ ChatGPT (Codex) / Claude / Google AI Pro (Antigravity) の 5 時間ウィンド�
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import math
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -34,6 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Mapping, TypedDict
 
 SERVER_NAME = "usage-dashboard"
 SERVER_VERSION = "0.2.0"
@@ -44,6 +47,71 @@ UA = "goose-usage-dashboard/" + SERVER_VERSION
 ENV_PREFIX = "AI_USAGE_"
 ALL_PROVIDERS = ("chatgpt", "claude", "google")
 GOOGLE_SOURCES = ("auto", "cli", "app")
+HTTP_RETRY_DELAYS = (1.0, 2.0)  # 秒。一時的なエラーのとき、この間隔で再試行する
+HTTP_RETRY_STATUSES = (502, 503, 504)  # 429 は再試行すると制限が長引くため含めない
+
+
+class _UsageWindowBase(TypedDict):
+    label: str
+    usedPercent: float | None  # None = 不明
+    resetsAt: str | None  # ISO 8601 (UTC)
+    windowSeconds: int | None
+    primary: bool  # 5 時間枠なら True
+
+
+class UsageWindow(_UsageWindowBase, total=False):
+    kind: str  # モデル別表示のときだけ付く
+
+
+class _FetchResultBase(TypedDict):
+    plan: str | None
+    account: str | None
+    limitReached: bool
+    windows: list[UsageWindow]
+    source: str
+
+
+class FetchResult(_FetchResultBase, total=False):
+    """各 fetch_* の戻り値。"""
+
+    perModel: bool
+
+
+class StaleResult(TypedDict, total=False):
+    """取得失敗時に添える前回成功値。"""
+
+    windows: list[UsageWindow]
+    plan: str | None
+    account: str | None
+    fetchedAt: str | None
+    perModel: bool | None
+
+
+class _ProviderResultBase(TypedDict):
+    id: str
+    name: str
+    status: str  # ok | auth | offline | rate_limit | error
+    fetchedAt: str | None
+
+
+class ProviderResult(_ProviderResultBase, total=False):
+    """1 サービス分の結果。status が ok なら FetchResult の項目、それ以外なら error などが入る。"""
+
+    plan: str | None
+    account: str | None
+    limitReached: bool
+    windows: list[UsageWindow]
+    source: str
+    perModel: bool
+    error: str
+    hint: str
+    loginCommand: str
+    stale: StaleResult
+
+
+class Snapshot(TypedDict):
+    generatedAt: str | None
+    providers: list[ProviderResult]
 
 
 @dataclass
@@ -215,11 +283,11 @@ def jwt_exp(token: str) -> float | None:
 class FetchError(Exception):
     def __init__(self, msg: str, kind: str = "error", hint: str | None = None):
         super().__init__(msg)
-        self.kind = kind  # error | auth | offline
+        self.kind = kind  # error | auth | offline | rate_limit
         self.hint = hint
 
 
-AUTH_GUIDES = {
+AUTH_GUIDES: dict[str, dict[str, Any]] = {
     "chatgpt": {
         "loginCommand": "codex login",
         "steps": [
@@ -251,7 +319,36 @@ def auth_guide_text(pid: str) -> str | None:
     return " ".join(g["steps"])
 
 
-def http_json(url, headers=None, data=None, context=None):
+def _is_retryable(e: Exception) -> bool:
+    if isinstance(e, urllib.error.HTTPError):
+        return e.code in HTTP_RETRY_STATUSES
+    # 証明書の検証エラーは待っても直らない
+    return not isinstance(getattr(e, "reason", e), ssl.SSLCertVerificationError)
+
+
+def _http_fetch_error(e: Exception) -> FetchError:
+    if isinstance(e, urllib.error.HTTPError):
+        if e.code in (401, 403):
+            return FetchError(f"認証エラー (HTTP {e.code})。再ログインしてください。", "auth")
+        if e.code == 429:
+            return FetchError("レート制限中 (HTTP 429)。しばらく待って再取得してください。", "rate_limit")
+        try:
+            detail = e.read().decode(errors="replace")[:200]
+        except (OSError, http.client.HTTPException):
+            detail = ""
+        return FetchError(f"HTTP {e.code}: {detail}")
+    reason = getattr(e, "reason", e)
+    if isinstance(reason, socket.timeout):
+        return FetchError(f"接続がタイムアウトしました（{CFG.http_timeout:g} 秒）。", "offline")
+    return FetchError(f"接続できません: {reason or type(e).__name__}", "offline")
+
+
+def http_json(url, headers=None, data=None, context=None, retry: bool = False) -> dict[str, Any]:
+    """JSON オブジェクトを取得する。
+
+    retry=True なら一時的なエラーを HTTP_RETRY_DELAYS の間隔で再試行する。
+    全体が長引かないよう、開始から http_timeout 秒を過ぎる再試行はしない。
+    """
     h = {"User-Agent": UA, "Accept": "application/json"}
     h.update(headers or {})
     body = None
@@ -259,21 +356,66 @@ def http_json(url, headers=None, data=None, context=None):
         body = json.dumps(data).encode()
         h.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, headers=h, data=body)
+    delays = list(HTTP_RETRY_DELAYS) if retry else []
+    deadline = time.monotonic() + CFG.http_timeout
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=CFG.http_timeout, context=context) as r:
+                raw = r.read()
+            break
+        except (OSError, http.client.HTTPException) as e:  # URLError / HTTPError / timeout は OSError
+            err = _http_fetch_error(e)
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
+            if not delays or not _is_retryable(e) or time.monotonic() + delays[0] >= deadline:
+                raise err from e
+            delay = delays.pop(0)
+            log(f"temporary error, retrying in {delay:g}s:", err)
+            time.sleep(delay)
     try:
-        with urllib.request.urlopen(req, timeout=CFG.http_timeout, context=context) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode(errors="replace")[:200]
-        if e.code in (401, 403):
-            raise FetchError(f"認証エラー (HTTP {e.code})。再ログインしてください。", "auth")
-        if e.code == 429:
-            raise FetchError("レート制限中 (HTTP 429)。しばらく待って再取得してください。", "rate_limit")
-        raise FetchError(f"HTTP {e.code}: {detail}")
-    except urllib.error.URLError as e:
-        raise FetchError(f"接続できません: {e.reason}", "offline")
+        parsed = json.loads(raw.decode())
+    except ValueError as e:
+        raise FetchError("応答を JSON として解釈できません。API の仕様が変わった可能性があります。") from e
+    if not isinstance(parsed, dict):
+        raise _schema_error("(全体)")
+    return parsed
 
 
-def window(label, used_pct, reset_ts, window_sec=None, primary=False):
+# API 応答の検証。形式が変わったときに、空や誤った値を「取得成功」として扱わないためのもの。
+def _schema_error(name: str) -> FetchError:
+    return FetchError(f"応答の形式が想定と異なります: {name}。API の仕様が変わった可能性があります。")
+
+
+def _require_dict(obj: dict, key: str) -> dict | None:
+    """キーの欠損と型違いはエラー、null は「枠なし」として None を返す。"""
+    if key not in obj or not isinstance(obj[key], (dict, type(None))):
+        raise _schema_error(key)
+    return obj[key]
+
+
+def _require_number(obj: dict, key: str) -> float | None:
+    """キーの欠損と数値以外はエラー、null は「不明」として None を返す。"""
+    if key not in obj:
+        raise _schema_error(key)
+    v = obj[key]
+    if v is None:
+        return None
+    try:
+        n = math.nan if isinstance(v, bool) else float(v)
+    except (TypeError, ValueError):
+        n = math.nan
+    if not math.isfinite(n):
+        raise _schema_error(key)
+    return n
+
+
+def window(
+    label: str,
+    used_pct: float | None,
+    reset_ts: float | None,
+    window_sec: int | None = None,
+    primary: bool = False,
+) -> UsageWindow:
     used = None if used_pct is None else max(0.0, min(100.0, float(used_pct)))
     return {
         "label": label,
@@ -307,7 +449,7 @@ def chatgpt_tokens():
     return cands
 
 
-def fetch_chatgpt():
+def fetch_chatgpt() -> FetchResult:
     cands = chatgpt_tokens()
     if not cands:
         raise FetchError(
@@ -327,20 +469,23 @@ def fetch_chatgpt():
     if account:
         h["ChatGPT-Account-Id"] = account
     try:
-        d = http_json(CFG.chatgpt_usage_url, h)
+        d = http_json(CFG.chatgpt_usage_url, h, retry=True)
     except FetchError as e:
         if e.kind == "auth" and not e.hint:
             e.hint = auth_guide_text("chatgpt")
         raise
-    rl = d.get("rate_limit") or {}
+    rl = _require_dict(d, "rate_limit") or {}
+    if rl and not ("primary_window" in rl or "secondary_window" in rl):
+        raise _schema_error("rate_limit")
     wins = []
     for key, primary in (("primary_window", True), ("secondary_window", False)):
-        w = rl.get(key)
+        w = _require_dict(rl, key) if key in rl else None
         if not w:
             continue
-        sec = w.get("limit_window_seconds")
+        raw_sec = _require_number(w, "limit_window_seconds")
+        sec = None if raw_sec is None else int(raw_sec)
         label = "5時間" if sec == 18000 else ("週間" if sec == 604800 else f"{round((sec or 0) / 3600)}時間")
-        wins.append(window(label, w.get("used_percent"), w.get("reset_at"), sec, primary))
+        wins.append(window(label, _require_number(w, "used_percent"), _require_number(w, "reset_at"), sec, primary))
     return {
         "plan": (d.get("plan_type") or "").capitalize() or None,
         "account": d.get("email"),
@@ -370,7 +515,7 @@ def claude_creds():
     return None, None
 
 
-def fetch_claude():
+def fetch_claude() -> FetchResult:
     c, src = claude_creds()
     if not c or not c.get("accessToken"):
         raise FetchError(
@@ -389,19 +534,22 @@ def fetch_claude():
         d = http_json(
             CFG.claude_usage_url,
             {"Authorization": f"Bearer {c['accessToken']}", "anthropic-beta": "oauth-2025-04-20"},
+            retry=True,
         )
     except FetchError as e:
         if e.kind == "auth" and not e.hint:
             e.hint = auth_guide_text("claude")
         raise
+    if not ("five_hour" in d or "seven_day" in d):
+        raise _schema_error("five_hour")
     wins = []
-    fh = d.get("five_hour")
+    fh = _require_dict(d, "five_hour") if "five_hour" in d else None
     if fh:
-        wins.append(window("5時間", fh.get("utilization"), parse_iso(fh.get("resets_at")), 18000, True))
+        wins.append(window("5時間", _require_number(fh, "utilization"), parse_iso(fh.get("resets_at")), 18000, True))
     for key, label in (("seven_day", "週間"), ("seven_day_opus", "週間 (Opus)"), ("seven_day_sonnet", "週間 (Sonnet)")):
-        w = d.get(key)
+        w = _require_dict(d, key) if key in d else None
         if w:
-            wins.append(window(label, w.get("utilization"), parse_iso(w.get("resets_at")), 604800))
+            wins.append(window(label, _require_number(w, "utilization"), parse_iso(w.get("resets_at")), 604800))
     sub = c.get("subscriptionType")
     return {
         "plan": sub.capitalize() if sub else None,
@@ -454,10 +602,10 @@ def antigravity_servers():
     return servers
 
 
-QUOTA_WINDOWS = {"5h": ("5時間", 18000), "weekly": ("週間", 604800)}
+QUOTA_WINDOWS: dict[Any, tuple[str, int | None]] = {"5h": ("5時間", 18000), "weekly": ("週間", 604800)}
 
 
-def quota_summary_windows(summary: dict) -> list:
+def quota_summary_windows(summary: dict) -> list[UsageWindow]:
     """RetrieveUserQuotaSummary の応答を表示用の枠に変換する。
     グループ名・枠の種類は API の返す値をそのまま使い、モデル名には依存しない。"""
     wins = []
@@ -552,7 +700,7 @@ def _extract_agy_groups(payload: dict) -> list | None:
     return None
 
 
-def agy_usage_windows(payload: dict) -> list:
+def agy_usage_windows(payload: dict) -> list[UsageWindow]:
     """`agy usage --json` / `agy -p "/usage" --output-format json` の応答を表示用の枠に変換する。"""
     if not isinstance(payload, dict):
         raise FetchError("Antigravity CLI (agy) の出力形式が不正です。", "error")
@@ -621,7 +769,7 @@ def _run_agy_json(args: list[str]) -> subprocess.CompletedProcess:
     )
 
 
-def fetch_google_cli() -> dict:
+def fetch_google_cli() -> FetchResult:
     cache_key = _agy_bin_cache_key(CFG.agy_bin)
     with _agy_cache_lock:
         use_prompt_only = cache_key in _agy_prompt_fallback_cache
@@ -635,7 +783,13 @@ def fetch_google_cli() -> dict:
     for cmd in commands:
         try:
             proc = _run_agy_json(cmd)
-        except (FileNotFoundError, PermissionError):
+        except PermissionError:
+            raise FetchError(
+                "Antigravity CLI (agy) の実行権限がありません。--agy-bin の指定先を確認してください。",
+                "offline",
+                hint=auth_guide_text("google"),
+            )
+        except FileNotFoundError:
             raise FetchError(
                 "Antigravity CLI (agy) が見つかりません。",
                 "offline",
@@ -698,7 +852,7 @@ def fetch_google_cli() -> dict:
     }
 
 
-def fetch_google_app():
+def fetch_google_app() -> FetchResult:
     servers = antigravity_servers()
     if not servers:
         raise FetchError(
@@ -728,7 +882,7 @@ def fetch_google_app():
                 break
         if data:
             break
-    if not data:
+    if not data or endpoint is None:
         raise FetchError(f"Antigravity の API に接続できません: {last_err}", "offline")
 
     us = data.get("userStatus") or {}
@@ -834,7 +988,7 @@ def _combine_google_errors(cli_err: FetchError, app_err: FetchError) -> FetchErr
     )
 
 
-def fetch_google():
+def fetch_google() -> FetchResult:
     if CFG.google_source == "cli":
         return fetch_google_cli()
     if CFG.google_source == "app":
@@ -864,10 +1018,15 @@ _mem_cache: dict = {}
 
 
 def load_disk_cache() -> dict:
+    """前回成功値を読む。壊れたキャッシュで取得全体が止まらないよう、不正な要素は捨てる。"""
     try:
-        return json.loads(CFG.cache_file.read_text())
+        d = json.loads(CFG.cache_file.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    providers = d.get("providers") if isinstance(d, dict) else None
+    if not isinstance(providers, list):
+        return {}
+    return {"providers": [p for p in providers if isinstance(p, dict) and isinstance(p.get("id"), str)]}
 
 
 def save_disk_cache(d: dict):
@@ -890,20 +1049,21 @@ def save_disk_cache(d: dict):
                 pass
 
 
-def snapshot(force: bool = False) -> dict:
+def snapshot(force: bool = False) -> Snapshot:
     global _mem_cache
     with _lock:
         if not force and _mem_cache and now_ts() - _mem_cache.get("_ts", 0) < CFG.min_fetch_interval:
             return _mem_cache["data"]
         prev = {p["id"]: p for p in (load_disk_cache().get("providers") or [])}
 
-        def run(item):
+        def run(item) -> ProviderResult:
             pid, name, fn = item
-            base = {"id": pid, "name": name, "fetchedAt": iso(now_ts())}
+            res: ProviderResult = {"id": pid, "name": name, "status": "ok", "fetchedAt": iso(now_ts())}
             try:
-                return {**base, "status": "ok", **fn()}
+                return {**res, **fn()}
             except FetchError as e:
-                res = {**base, "status": e.kind, "error": str(e)}
+                res["status"] = e.kind
+                res["error"] = str(e)
                 hint = e.hint or (auth_guide_text(pid) if e.kind in ("auth", "offline") else None)
                 if hint:
                     res["hint"] = hint
@@ -911,11 +1071,13 @@ def snapshot(force: bool = False) -> dict:
                 if guide and e.kind in ("auth", "offline"):
                     res["loginCommand"] = guide["loginCommand"]
             except Exception as e:  # noqa: BLE001
-                res = {**base, "status": "error", "error": f"{type(e).__name__}: {e}"}
+                res["status"] = "error"
+                res["error"] = f"{type(e).__name__}: {e}"
             # 失敗時は前回成功値を「古いデータ」として添える
             old = prev.get(pid)
             if old and old.get("windows"):
-                res["stale"] = {k: old.get(k) for k in ("windows", "plan", "account", "fetchedAt", "perModel")}
+                res["stale"] = {"windows": old["windows"], "plan": old.get("plan"), "account": old.get("account"),
+                                "fetchedAt": old.get("fetchedAt"), "perModel": old.get("perModel")}
             return res
 
         items = enabled_providers()
@@ -934,7 +1096,7 @@ def snapshot(force: bool = False) -> dict:
                 merged.append(prev[r["id"]] if prev[r["id"]].get("status") == "ok" else r)
         save_disk_cache({"providers": merged})
 
-        data = {"generatedAt": iso(now_ts()), "providers": results}
+        data: Snapshot = {"generatedAt": iso(now_ts()), "providers": results}
         _mem_cache = {"_ts": now_ts(), "data": data}
         return data
 
@@ -961,7 +1123,7 @@ def parse_email_overrides(items: list[str] | None) -> dict[str, str]:
 
 
 def apply_account_policy(
-    data: dict,
+    data: Mapping[str, Any],
     include_email: bool | None = None,
     account_overrides: dict[str, str] | None = None,
 ) -> dict:

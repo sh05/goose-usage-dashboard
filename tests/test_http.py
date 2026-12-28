@@ -1,0 +1,135 @@
+"""ネットワークに出ない、HTTP の再試行と応答検証のテスト。"""
+import email.message
+import io
+import json
+import socket
+import ssl
+import sys
+import tempfile
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import exporter  # noqa: E402
+import server  # noqa: E402
+
+
+def http_error(code):
+    return urllib.error.HTTPError("https://example.invalid", code, "x", email.message.Message(), io.BytesIO(b"detail"))
+
+
+class HttpJsonTest(unittest.TestCase):
+    def call(self, effects, retry=True):
+        """(結果または FetchError, 呼び出し回数, 待ち時間の一覧) を返す。"""
+        effects = [io.BytesIO(e) if isinstance(e, bytes) else e for e in effects]
+        with mock.patch.object(server.urllib.request, "urlopen", side_effect=effects) as opened, \
+                mock.patch.object(server.time, "sleep") as sleep, mock.patch.object(server, "log"):
+            try:
+                result = server.http_json("https://example.invalid", retry=retry)
+            except server.FetchError as e:
+                result = e
+        return result, opened.call_count, [c.args[0] for c in sleep.call_args_list]
+
+    def test_retries_transient_errors_with_backoff(self):
+        for transient in (lambda: http_error(503), lambda: urllib.error.URLError("refused"),
+                          lambda: ConnectionResetError("reset")):
+            result, calls, sleeps = self.call([transient(), transient(), b'{"a": 1}'])
+            self.assertEqual((result, calls, sleeps), ({"a": 1}, 3, [1.0, 2.0]))
+
+    def test_gives_up_after_max_retries(self):
+        result, calls, _ = self.call([http_error(502) for _ in range(5)])
+        self.assertEqual((result.kind, calls), ("error", 3))
+        self.assertIn("HTTP 502", str(result))
+
+    def test_does_not_retry_permanent_errors(self):
+        for err, kind in ((http_error(429), "rate_limit"), (http_error(401), "auth"), (http_error(500), "error"),
+                          (urllib.error.URLError(ssl.SSLCertVerificationError("bad cert")), "offline")):
+            result, calls, sleeps = self.call([err])
+            self.assertEqual((result.kind, calls, sleeps), (kind, 1, []))
+
+    def test_no_retry_unless_requested(self):
+        result, calls, _ = self.call([http_error(503)], retry=False)
+        self.assertEqual((result.kind, calls), ("error", 1))
+
+    def test_timeout_is_offline_and_not_retried_past_deadline(self):
+        for err in (socket.timeout("timed out"), urllib.error.URLError(socket.timeout("timed out"))):
+            with mock.patch.object(server.time, "monotonic", side_effect=[0.0, server.CFG.http_timeout]):
+                result, calls, _ = self.call([err])
+            self.assertEqual((result.kind, calls), ("offline", 1))
+            self.assertIn("タイムアウト", str(result))
+
+    def test_rejects_non_json_and_non_object(self):
+        for body in (b"<html>", b"[]", b"null", b"\xff"):
+            result, _, _ = self.call([body])
+            self.assertIsInstance(result, server.FetchError)
+            self.assertEqual(result.kind, "error")
+
+
+class ResponseValidationTest(unittest.TestCase):
+    def fetch(self, provider, payload):
+        with mock.patch.object(server, "chatgpt_tokens", return_value=[("codex", "t", None)]), \
+                mock.patch.object(server, "claude_creds", return_value=({"accessToken": "t"}, "file")), \
+                mock.patch.object(server, "http_json", return_value=payload):
+            return getattr(server, "fetch_" + provider)()
+
+    def test_valid_chatgpt(self):
+        w = {"used_percent": 12, "reset_at": 1893456000, "limit_window_seconds": 18000}
+        r = self.fetch("chatgpt", {"plan_type": "plus", "rate_limit": {"primary_window": w, "secondary_window": None}})
+        self.assertEqual(r["plan"], "Plus")
+        self.assertEqual(r["windows"], [{"label": "5時間", "usedPercent": 12.0, "windowSeconds": 18000,
+                                         "resetsAt": "2030-01-01T00:00:00+00:00", "primary": True}])
+
+    def test_valid_claude_with_null_windows(self):
+        r = self.fetch("claude", {"five_hour": {"utilization": 0, "resets_at": None}, "seven_day": None})
+        self.assertEqual([(w["label"], w["usedPercent"]) for w in r["windows"]], [("5時間", 0.0)])
+
+    def test_null_means_no_windows(self):
+        self.assertEqual(self.fetch("chatgpt", {"rate_limit": None})["windows"], [])
+        self.assertEqual(self.fetch("claude", {"five_hour": None})["windows"], [])
+
+    def test_changed_schema_is_an_error(self):
+        ok = {"used_percent": 1, "reset_at": 1, "limit_window_seconds": 18000}
+        cases = [("chatgpt", {}), ("chatgpt", {"rate_limit": []}), ("chatgpt", {"rate_limit": {"renamed": ok}}),
+                 ("chatgpt", {"rate_limit": {"primary_window": {**ok, "used_percent": "many"}}}),
+                 ("chatgpt", {"rate_limit": {"primary_window": {"reset_at": 1, "limit_window_seconds": 1}}}),
+                 ("claude", {}), ("claude", {"five_hour": 3}), ("claude", {"five_hour": {"used": 3}}),
+                 ("claude", {"five_hour": {"utilization": True}}), ("claude", {"five_hour": {"utilization": float("nan")}})]
+        for provider, payload in cases:
+            with self.subTest(provider=provider, payload=payload), self.assertRaises(server.FetchError) as caught:
+                self.fetch(provider, payload)
+            self.assertEqual(caught.exception.kind, "error")
+
+
+class DiskCacheTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(server.configure, server.Config())
+        server.configure(server.Config(providers=["claude"], cache_dir=Path(tmp.name)))
+
+    def test_malformed_cache_does_not_break_snapshot(self):
+        for bad in ([], {"providers": {}}, {"providers": [None, {}, {"id": 1}]}):
+            server.CFG.cache_file.write_text(json.dumps(bad))
+            with mock.patch.object(server, "PROVIDERS", [("claude", "Claude", mock.Mock(side_effect=server.FetchError("x")))]):
+                p = server.snapshot(force=True)["providers"][0]
+            self.assertEqual((p["status"], p["error"]), ("error", "x"))
+
+    def test_cache_file_is_owner_only(self):
+        server.CFG.cache_file.write_text("{}")
+        server.CFG.cache_file.chmod(0o644)
+        server.save_disk_cache({"providers": []})
+        self.assertEqual(server.CFG.cache_file.stat().st_mode & 0o777, 0o600)
+
+
+class LoopbackTest(unittest.TestCase):
+    def test_is_loopback(self):
+        for host in ("127.0.0.1", "localhost", "::1"):
+            self.assertTrue(exporter.is_loopback(host), host)
+        for host in ("0.0.0.0", "", "192.168.1.2", "my-mac.local"):
+            self.assertFalse(exporter.is_loopback(host), host)
+
+
+if __name__ == "__main__":
+    unittest.main()

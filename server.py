@@ -35,6 +35,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Mapping, TypedDict
 
@@ -49,6 +50,8 @@ ALL_PROVIDERS = ("chatgpt", "claude", "google")
 GOOGLE_SOURCES = ("auto", "cli", "app")
 HTTP_RETRY_DELAYS = (1.0, 2.0)  # 秒。一時的なエラーのとき、この間隔で再試行する
 HTTP_RETRY_STATUSES = (502, 503, 504)  # 429 は再試行すると制限が長引くため含めない
+RATE_LIMIT_PAUSES = (240.0, 480.0, 900.0)  # 秒。429 が続くとき、次の取得まで空ける時間
+RATE_LIMIT_PAUSE_MAX = 3600.0  # Retry-After がこれより長くても、ここで打ち切る
 
 
 class _UsageWindowBase(TypedDict):
@@ -225,6 +228,7 @@ def config_from_args(args, environ=None) -> Config:
 
 
 CFG = Config()
+_rate_limits: dict[str, tuple[int, float]] = {}  # provider -> (429 の連続回数, 次に取得してよい時刻)
 _agy_cache_lock = threading.Lock()
 _agy_prompt_fallback_cache: set[tuple[str, int | None]] = set()
 
@@ -234,6 +238,7 @@ def configure(cfg: Config) -> None:
     global CFG, _mem_cache
     CFG = cfg
     _mem_cache = {}
+    _rate_limits.clear()
     with _agy_cache_lock:
         _agy_prompt_fallback_cache.clear()
 
@@ -281,8 +286,9 @@ def jwt_exp(token: str) -> float | None:
 
 
 class FetchError(Exception):
-    def __init__(self, msg: str, kind: str = "error", hint: str | None = None):
+    def __init__(self, msg: str, kind: str = "error", hint: str | None = None, retry_after: float | None = None):
         super().__init__(msg)
+        self.retry_after = retry_after  # 秒。サーバーが Retry-After で指定した待ち時間
         self.kind = kind  # error | auth | offline | rate_limit
         self.hint = hint
 
@@ -319,6 +325,20 @@ def auth_guide_text(pid: str) -> str | None:
     return " ".join(g["steps"])
 
 
+def parse_retry_after(value: str | None) -> float | None:
+    """Retry-After ヘッダー（秒数または HTTP 日付）を、今からの秒数に変換する。"""
+    if not value:
+        return None
+    try:
+        sec = float(value)
+    except ValueError:
+        try:
+            sec = parsedate_to_datetime(value).timestamp() - now_ts()
+        except (TypeError, ValueError):
+            return None
+    return sec if math.isfinite(sec) and sec > 0 else None
+
+
 def _is_retryable(e: Exception) -> bool:
     if isinstance(e, urllib.error.HTTPError):
         return e.code in HTTP_RETRY_STATUSES
@@ -331,7 +351,8 @@ def _http_fetch_error(e: Exception) -> FetchError:
         if e.code in (401, 403):
             return FetchError(f"認証エラー (HTTP {e.code})。再ログインしてください。", "auth")
         if e.code == 429:
-            return FetchError("レート制限中 (HTTP 429)。しばらく待って再取得してください。", "rate_limit")
+            return FetchError("レート制限中 (HTTP 429)。しばらく待って再取得してください。", "rate_limit",
+                              retry_after=parse_retry_after(e.headers.get("Retry-After") if e.headers else None))
         try:
             detail = e.read().decode(errors="replace")[:200]
         except (OSError, http.client.HTTPException):
@@ -1049,6 +1070,28 @@ def save_disk_cache(d: dict):
                 pass
 
 
+def fetch_with_pause(pid: str, fn) -> FetchResult:
+    """fn() を呼ぶ。429 のあとは、待ち時間が過ぎるまで上流に問い合わせない（force でも同じ）。
+
+    記録はプロセス内だけに持つ。CLI の --print などは毎回新しいプロセスなので影響を受けない。
+    """
+    count, until = _rate_limits.get(pid, (0, 0.0))
+    if now_ts() < until:
+        at = datetime.fromtimestamp(until).strftime("%H:%M")
+        raise FetchError(f"レート制限のため取得を休止中です。{at} 以降に再取得します。", "rate_limit")
+    try:
+        result = fn()
+    except FetchError as e:
+        if e.kind == "rate_limit":
+            pause = max(RATE_LIMIT_PAUSES[min(count, len(RATE_LIMIT_PAUSES) - 1)], e.retry_after or 0.0)
+            pause = min(pause, RATE_LIMIT_PAUSE_MAX)
+            _rate_limits[pid] = (count + 1, now_ts() + pause)
+            log(f"{pid}: rate limited, pausing for {pause:.0f}s (Retry-After: {e.retry_after})")
+        raise
+    _rate_limits.pop(pid, None)
+    return result
+
+
 def snapshot(force: bool = False) -> Snapshot:
     global _mem_cache
     with _lock:
@@ -1060,7 +1103,7 @@ def snapshot(force: bool = False) -> Snapshot:
             pid, name, fn = item
             res: ProviderResult = {"id": pid, "name": name, "status": "ok", "fetchedAt": iso(now_ts())}
             try:
-                return {**res, **fn()}
+                return {**res, **fetch_with_pause(pid, fn)}
             except FetchError as e:
                 res["status"] = e.kind
                 res["error"] = str(e)

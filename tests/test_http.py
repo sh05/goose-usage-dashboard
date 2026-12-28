@@ -67,6 +67,80 @@ class HttpJsonTest(unittest.TestCase):
             self.assertEqual(result.kind, "error")
 
 
+class RateLimitPauseTest(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(server.configure, server.Config())
+        server.configure(server.Config())
+        self.now = 1000.0
+        for target, value in (("now_ts", lambda: self.now), ("log", lambda *a: None)):
+            patcher = mock.patch.object(server, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def attempt(self, fn, at):
+        self.now = at
+        try:
+            return server.fetch_with_pause("claude", fn)
+        except server.FetchError as e:
+            return e.kind
+
+    def test_pause_grows_and_resets_after_success(self):
+        fn = mock.Mock(side_effect=server.FetchError("x", "rate_limit"))
+        t = 1000.0
+        for i, pause in enumerate((240, 480, 900, 900), start=1):
+            self.assertEqual(self.attempt(fn, t), "rate_limit")
+            self.assertEqual(self.attempt(fn, t + pause - 1), "rate_limit")
+            self.assertEqual(fn.call_count, i)  # 休止中は上流を呼ばない
+            t += pause
+        fn.side_effect = None
+        fn.return_value = {"windows": []}
+        self.assertEqual(self.attempt(fn, t), {"windows": []})
+        fn.side_effect = server.FetchError("x", "rate_limit")
+        self.attempt(fn, t + 1)
+        self.assertEqual(server._rate_limits["claude"], (1, t + 241))
+
+    def test_other_errors_do_not_pause(self):
+        fn = mock.Mock(side_effect=server.FetchError("x", "offline"))
+        self.attempt(fn, 1000)
+        self.attempt(fn, 1001)
+        self.assertEqual(fn.call_count, 2)
+
+    def test_retry_after_is_respected_and_capped(self):
+        for retry_after, pause in ((10, 240), (600, 600), (86400, 3600)):
+            server._rate_limits.clear()
+            self.attempt(mock.Mock(side_effect=server.FetchError("x", "rate_limit", retry_after=retry_after)), 1000)
+            self.assertEqual(server._rate_limits["claude"][1], 1000 + pause)
+
+    def test_retry_after_header(self):
+        self.now = 1893456000.0
+        for value, expected in (("120", 120.0), ("Tue, 01 Jan 2030 00:01:00 GMT", 60.0),
+                                (None, None), ("soon", None), ("-5", None), ("nan", None)):
+            self.assertEqual(server.parse_retry_after(value), expected, value)
+        error = http_error(429)
+        error.headers["Retry-After"] = "300"
+        self.assertEqual(server._http_fetch_error(error).retry_after, 300.0)
+
+
+class ExporterLogTest(unittest.TestCase):
+    def test_status_is_logged_as_json_only_on_change(self):
+        exp = exporter.Exporter()
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            for status in ("ok", "rate_limit", "rate_limit", "ok"):
+                exp.log_status_changes([{"id": "claude", "status": status}])
+        records = [json.loads(line) for line in err.getvalue().splitlines()]
+        self.assertEqual([(r["previous"], r["status"], r["level"]) for r in records],
+                         [(None, "ok", "info"), ("ok", "rate_limit", "warning"), ("rate_limit", "ok", "info")])
+
+    def test_exception_stays_on_one_line(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                exporter.safe_log("x", "error", exc=True, path=Path("/tmp/a"))
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertIn("boom", json.loads(err.getvalue())["traceback"])
+
+
 class ResponseValidationTest(unittest.TestCase):
     def fetch(self, provider, payload):
         with mock.patch.object(server, "chatgpt_tokens", return_value=[("codex", "t", None)]), \

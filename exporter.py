@@ -127,7 +127,7 @@ def safe_log(event, level='info', exc=False, **fields):
 
 
 class Exporter:
-    def __init__(self, interval=60, overrides=None, include_email=False, prom_file=None, json_file=None, app_file=None):
+    def __init__(self, interval=300, overrides=None, include_email=False, prom_file=None, json_file=None, app_file=None):
         self.interval, self.overrides, self.include_email = interval, overrides or {}, include_email
         self.prom_file, self.json_file, self.app_file = prom_file, json_file, app_file
         self.lock = threading.Lock()
@@ -269,7 +269,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Background AI usage HTTP and file exporter (no authentication; protect LAN access).')
     ap.add_argument('--host', default='127.0.0.1', help='Bind address; use 0.0.0.0 for LAN access')
     ap.add_argument('--port', type=int, default=9477)
-    ap.add_argument('--interval', type=float, default=120, help='Seconds between collection completions (default: 120)')
+    ap.add_argument('--interval', type=float, default=300, help='Seconds between collection completions (default: 300)')
     ap.add_argument('--prom-file', help='Atomically export Prometheus text to this path')
     ap.add_argument('--json-file', help='Atomically export JSON to this path')
     ap.add_argument('--app-file', help='Atomically export Goose Apps HTML to this path')

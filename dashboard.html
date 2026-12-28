@@ -717,7 +717,7 @@
     }
   }
   tick(); setInterval(tick, 1000);
-  setInterval(() => { if (!isHttpStandalone && $("#auto").checked && !document.hidden) load(true); }, AUTO_REFRESH_MS);
+  setInterval(() => { if (!isHttpStandalone && $("#auto").checked && !document.hidden) load(false); }, AUTO_REFRESH_MS);
   // スナップショット / HTTP 配信利用時は常駐 exporter の定期更新を 1 分ごとに読み直す
   setInterval(() => { if ((toolUnavailable || isHttpStandalone) && $("#auto").checked && !document.hidden) load(false); }, 60 * 1000);
   setInterval(() => { if (data && !fetching) render(); }, 60000);

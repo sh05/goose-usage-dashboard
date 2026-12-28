@@ -190,6 +190,37 @@ class DiskCacheTest(unittest.TestCase):
                 p = server.snapshot(force=True)["providers"][0]
             self.assertEqual((p["status"], p["error"]), ("error", "x"))
 
+    def fetch(self, now, force=False, fail=False, new_process=False):
+        """(結果, 上流を呼んだ回数) を返す。new_process はメモリ上のキャッシュがない状態にする。"""
+        if new_process:
+            server.configure(server.CFG)
+        fn = mock.Mock(return_value={"windows": [{"label": "5時間", "usedPercent": 1}]})
+        if fail:
+            fn.side_effect = server.FetchError("x", "offline")
+        with mock.patch.object(server, "PROVIDERS", [("claude", "Claude", fn)]), \
+                mock.patch.object(server, "now_ts", return_value=float(now)), mock.patch.object(server, "log"):
+            return server.snapshot(force=force)["providers"][0], fn.call_count
+
+    def test_other_process_reuses_result_for_five_minutes(self):
+        first, calls = self.fetch(100000, force=True)
+        self.assertEqual(calls, 1)
+        reused, calls = self.fetch(100299, new_process=True)
+        self.assertEqual((reused["fetchedAt"], calls), (first["fetchedAt"], 0))
+        self.assertEqual(self.fetch(100001, force=True, new_process=True)[1], 1)  # force は上流に問い合わせる
+        self.assertEqual(self.fetch(100301, new_process=True)[1], 1)
+        self.assertEqual(self.fetch(90000, new_process=True)[1], 1)  # 未来の時刻の値は使わない
+
+    def test_failure_is_retried_before_five_minutes(self):
+        self.assertEqual(self.fetch(100000, fail=True)[0]["status"], "offline")
+        self.assertEqual(self.fetch(100029)[1], 0)
+        self.assertEqual(self.fetch(100031)[0]["status"], "ok")
+
+    def test_success_is_reused_when_disk_is_not_writable(self):
+        with mock.patch.object(server, "save_disk_cache"):
+            self.assertEqual(self.fetch(100000)[1], 1)
+            self.assertEqual(self.fetch(100200)[1], 0)
+            self.assertEqual(self.fetch(100301)[1], 1)
+
     def test_cache_file_is_owner_only(self):
         server.CFG.cache_file.write_text("{}")
         server.CFG.cache_file.chmod(0o644)

@@ -210,6 +210,22 @@ class DiskCacheTest(unittest.TestCase):
         self.assertEqual(self.fetch(100301, new_process=True)[1], 1)
         self.assertEqual(self.fetch(90000, new_process=True)[1], 1)  # 未来の時刻の値は使わない
 
+    def test_print_uses_cache_only_when_requested(self):
+        cache_dir = str(server.CFG.cache_dir)
+        for args, calls in ((["--print", "--cached"], 1), (["--print", "--cached"], 0), (["--print"], 1)):
+            fn = mock.Mock(return_value={"windows": [], "account": "user@example.com"})
+            with mock.patch.object(server, "PROVIDERS", [("claude", "Claude", fn)]), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                server.main([*args, "--providers", "claude", "--cache-dir", cache_dir])
+            self.assertEqual(fn.call_count, calls)
+            self.assertEqual(json.loads(out.getvalue())["providers"][0]["status"], "ok")
+            self.assertNotIn("user@example.com", out.getvalue())
+
+    def test_cached_requires_print(self):
+        with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as e:
+            server.main(["--cached"])
+        self.assertEqual(e.exception.code, 2)
+
     def test_failure_is_retried_before_five_minutes(self):
         self.assertEqual(self.fetch(100000, fail=True)[0]["status"], "offline")
         self.assertEqual(self.fetch(100029)[1], 0)

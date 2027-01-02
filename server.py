@@ -1397,6 +1397,8 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="AI Usage Dashboard: MCP サーバー (stdio) / CLI。引数なしで MCP サーバーとして動く。")
     ap.add_argument("--print", dest="do_print", action="store_true", help="最新スナップショットを JSON で出力")
+    ap.add_argument("--cached", action="store_true",
+                    help="--print と併用。--min-fetch-interval 秒以内に取得した値があれば、上流に問い合わせずに使う")
     ap.add_argument("--check-auth", action="store_true", help="各サービスの認証状態とログイン手順を表示")
     ap.add_argument(
         "--email",
@@ -1412,6 +1414,8 @@ def main(argv=None):
     global ACCOUNT_OVERRIDES
     ap = build_parser()
     args = ap.parse_args(argv)
+    if args.cached and not args.do_print:
+        ap.error("--cached は --print と併用してください")
     try:
         configure(config_from_args(args))
         ACCOUNT_OVERRIDES = parse_email_overrides(args.email)
@@ -1422,7 +1426,7 @@ def main(argv=None):
         print(format_auth_report(d))
         sys.exit(0 if auth_status(d)["allOk"] else 1)
     if args.do_print:
-        d = apply_account_policy(snapshot(force=True), account_overrides=ACCOUNT_OVERRIDES)
+        d = apply_account_policy(snapshot(force=not args.cached), account_overrides=ACCOUNT_OVERRIDES)
         print(json.dumps(d, ensure_ascii=False, indent=2))
         return
     serve()

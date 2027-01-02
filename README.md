@@ -24,6 +24,7 @@ git clone https://github.com/sh05/goose-usage-dashboard.git
 cd goose-usage-dashboard
 python3 -I server.py --check-auth   # 各サービスの認証状態
 python3 -I server.py --print        # 最新スナップショットを JSON で出力
+python3 -I server.py --print --cached   # 5 分以内に取得した値があれば使い、なければ取得
 python3 -I server.py                # 引数なし（設定の引数だけでも可）で MCP サーバー (stdio)
 ```
 
@@ -149,7 +150,7 @@ python3 -I exporter.py --host 127.0.0.1 --port 9477 --interval 300 \
 - `/` ダッシュボード、`/metrics` Prometheus テキスト、`/usage.json` JSON、`/healthz` は取得ワーカーの生存・更新状態を確認（異常時 HTTP 503）。
 - `--host 0.0.0.0` で LAN の IPv4 インターフェースからアクセスできます。**認証・TLS はありません。LAN 内の接続可能な人は使用量を閲覧できます。信頼できるネットワークとファイアウォールで制限し、インターネットに公開しないでください。** 機微なネットワークでは localhost や認証付きプロキシを使用してください。localhost 以外で待ち受けると、起動時に警告をログへ出します。
 - メールアドレスは既定で非公開。`--email claude=you@example.com` のように表示用の値を指定すると、HTML と JSON に含まれ、LAN からも見えます。この引数は認証やアカウント選択には使いません。`--include-email` は API から得たアドレスも公開します。引数はプロセス一覧から見えることにも注意してください。
-- `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP は、exporter が 5 分以内に取得した値があればそれを使い、上流には問い合わせません。`force` を付けた呼び出しと CLI の `--print` / `--check-auth` は、追加の API リクエストを発生させます。
+- `--prom-file` / `--json-file` / `--app-file` は省略可。ファイルは置換方式で更新されます。既存の `build_app.py` の定期実行と同時に有効にしないでください（重複取得防止）。goose MCP は、exporter が 5 分以内に取得した値があればそれを使い、上流には問い合わせません。`force` を付けた呼び出しと CLI の `--print`（`--cached` なし）/ `--check-auth` は、追加の API リクエストを発生させます。
 - `ai_usage_provider_up`、`ai_usage_provider_status` と `ai_usage_provider_last_success_timestamp_seconds` で取得失敗・古さを確認できます。古い使用率は `stale="true"` で出力されます。`/healthz` の成功は上流の取得成功を意味しません。各サービスの取得成否は `ai_usage_provider_up` を確認してください。
 - OTLP Push は **未実装** です。`--otlp-endpoint` を指定すると起動エラーになります。OTLP が必要なら既存の Prometheus 対応 Collector で `/metrics` を収集・転送できます。
 - ログインが必要な場合はダッシュボードに案内を表示します。端末から `python3 -I server.py --check-auth` でも確認できます。ChatGPT は `codex login`、Claude は `claude`、Google は `agy` でログインしてください（`agy` が使えない場合は Antigravity アプリを起動してログインするとローカル API にフォールバックします）。ログイン操作やトークン更新は本プログラムが代行しません。

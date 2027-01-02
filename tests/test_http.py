@@ -248,6 +248,14 @@ class DiskCacheTest(unittest.TestCase):
             self.assertEqual(json.loads(out.getvalue())["providers"][0]["status"], "ok")
             self.assertNotIn("user@example.com", out.getvalue())
 
+    def test_filtered_run_keeps_other_providers_in_cache(self):
+        other = {"id": "chatgpt", "status": "ok", "windows": [], "fetchedAt": "2027-01-01T00:00:00+00:00"}
+        server.CFG.cache_file.write_text(json.dumps({"providers": [other, {"id": "unknown", "status": "ok"}]}))
+        self.fetch(100000, force=True)
+        saved = server.load_disk_cache()["providers"]
+        self.assertEqual([p["id"] for p in saved], ["claude", "chatgpt"])
+        self.assertEqual(saved[1], other)
+
     def test_cached_requires_print(self):
         with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit) as e:
             server.main(["--cached"])

@@ -1197,6 +1197,9 @@ def snapshot(force: bool = False) -> Snapshot:
                 merged.append(r)
             elif r["id"] in prev:
                 merged.append(prev[r["id"]] if prev[r["id"]].get("status") == "ok" else r)
+        # --providers で絞った実行が、共有キャッシュからほかのサービスの前回値を消さないようにする
+        fetched_ids = {r["id"] for r in results}
+        merged.extend(p for pid, p in prev.items() if pid not in fetched_ids and pid in ALL_PROVIDERS)
         save_disk_cache({"providers": merged})
 
         data: Snapshot = {"generatedAt": iso(now_ts()), "providers": results}

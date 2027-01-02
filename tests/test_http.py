@@ -69,8 +69,10 @@ class HttpJsonTest(unittest.TestCase):
 
 class RateLimitPauseTest(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         self.addCleanup(server.configure, server.Config())
-        server.configure(server.Config())
+        server.configure(server.Config(cache_dir=Path(tmp.name)))
         self.now = 1000.0
         for target, value in (("now_ts", lambda: self.now), ("log", lambda *a: None)):
             patcher = mock.patch.object(server, target, value)
@@ -97,7 +99,32 @@ class RateLimitPauseTest(unittest.TestCase):
         self.assertEqual(self.attempt(fn, t), {"windows": []})
         fn.side_effect = server.FetchError("x", "rate_limit")
         self.attempt(fn, t + 1)
-        self.assertEqual(server._rate_limits["claude"], (1, t + 241))
+        self.assertEqual(server.load_pause("claude"), (1, t + 241))
+
+    def test_pause_is_shared_between_processes(self):
+        limited = mock.Mock(side_effect=server.FetchError("x", "rate_limit"))
+        ok = mock.Mock(return_value={"windows": []})
+        self.attempt(limited, 1000)
+        server.configure(server.CFG)  # メモリ上の記録がない、別プロセスに相当
+        self.assertEqual(self.attempt(ok, 1239), "rate_limit")
+        self.assertEqual(ok.call_count, 0)
+        self.attempt(limited, 1240)
+        self.assertEqual(server.load_pause("claude"), (2, 1720.0))
+        self.assertEqual(self.attempt(ok, 1720), {"windows": []})
+        self.assertEqual(server.load_pause("claude"), (0, 0.0))
+
+    def test_broken_or_far_future_record_is_ignored(self):
+        for bad in ("", "[]", "{}", '{"count": 1, "until": "x"}', '{"count": 1, "until": NaN}',
+                    '{"count": 1, "until": 99999}'):
+            server._pause_file("claude").write_text(bad)
+            self.assertEqual(self.attempt(mock.Mock(return_value={"windows": []}), 1000), {"windows": []}, bad)
+
+    def test_pause_works_when_disk_is_not_writable(self):
+        fn = mock.Mock(side_effect=server.FetchError("x", "rate_limit"))
+        with mock.patch.object(server, "_write_private", return_value=False):
+            self.attempt(fn, 1000)
+            self.attempt(fn, 1239)
+        self.assertEqual(fn.call_count, 1)
 
     def test_other_errors_do_not_pause(self):
         fn = mock.Mock(side_effect=server.FetchError("x", "offline"))
@@ -107,9 +134,9 @@ class RateLimitPauseTest(unittest.TestCase):
 
     def test_retry_after_is_respected_and_capped(self):
         for retry_after, pause in ((10, 240), (600, 600), (86400, 3600)):
-            server._rate_limits.clear()
+            server.clear_pause("claude")
             self.attempt(mock.Mock(side_effect=server.FetchError("x", "rate_limit", retry_after=retry_after)), 1000)
-            self.assertEqual(server._rate_limits["claude"][1], 1000 + pause)
+            self.assertEqual(server.load_pause("claude")[1], 1000 + pause)
 
     def test_retry_after_header(self):
         self.now = 1893456000.0

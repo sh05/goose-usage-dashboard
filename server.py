@@ -229,7 +229,7 @@ def config_from_args(args, environ=None) -> Config:
 
 
 CFG = Config()
-_rate_limits: dict[str, tuple[int, float]] = {}  # provider -> (429 の連続回数, 次に取得してよい時刻)
+_rate_limits: dict[str, tuple[int, float]] = {}  # ファイルに書けないときの控え: provider -> (429 の連続回数, 次に取得してよい時刻)
 _agy_cache_lock = threading.Lock()
 _agy_prompt_fallback_cache: set[tuple[str, int | None]] = set()
 
@@ -1051,18 +1051,21 @@ def load_disk_cache() -> dict:
     return {"providers": [p for p in providers if isinstance(p, dict) and isinstance(p.get("id"), str)]}
 
 
-def save_disk_cache(d: dict):
+def _write_private(path: Path, d: dict) -> bool:
+    """所有者だけが読める JSON を置換方式で書く。失敗してもログに残すだけで、取得は止めない。"""
     import tempfile
     tmp = None
     try:
-        CFG.cache_dir.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".last-", dir=CFG.cache_dir)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".last-", dir=path.parent)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(d, f, ensure_ascii=False)
-        os.replace(tmp, CFG.cache_file)
+        os.replace(tmp, path)
         tmp = None
+        return True
     except Exception as e:  # noqa: BLE001
         log("cache save failed", e)
+        return False
     finally:
         if tmp is not None:
             try:
@@ -1071,12 +1074,53 @@ def save_disk_cache(d: dict):
                 pass
 
 
+def save_disk_cache(d: dict):
+    _write_private(CFG.cache_file, d)
+
+
+def _pause_file(pid: str) -> Path:
+    # サービスごとに分け、複数のプロセスが別のサービスの記録を上書きし合わないようにする
+    return CFG.cache_dir / f"rate-limit-{pid}.json"
+
+
+def load_pause(pid: str) -> tuple[int, float]:
+    """(429 の連続回数, 次に取得してよい時刻)。記録がないか壊れていれば (0, 0.0)。"""
+    if pid in _rate_limits:  # ファイルに書けなかったときだけ入る
+        return _rate_limits[pid]
+    try:
+        d = json.loads(_pause_file(pid).read_text(encoding="utf-8"))
+        count, until = int(d["count"]), float(d["until"])
+    except Exception:
+        return 0, 0.0
+    # 時計が戻った場合や壊れた値で、いつまでも取得が止まらないようにする
+    if count < 1 or not until <= now_ts() + RATE_LIMIT_PAUSE_MAX:
+        return 0, 0.0
+    return count, until
+
+
+def save_pause(pid: str, count: int, until: float) -> None:
+    if _write_private(_pause_file(pid), {"count": count, "until": until}):
+        _rate_limits.pop(pid, None)
+    else:
+        _rate_limits[pid] = (count, until)
+
+
+def clear_pause(pid: str) -> None:
+    _rate_limits.pop(pid, None)
+    try:
+        _pause_file(pid).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log("pause clear failed", e)
+
+
 def fetch_with_pause(pid: str, fn) -> FetchResult:
     """fn() を呼ぶ。429 のあとは、待ち時間が過ぎるまで上流に問い合わせない（force でも同じ）。
 
-    記録はプロセス内だけに持つ。CLI の --print などは毎回新しいプロセスなので影響を受けない。
+    記録は cache_dir に置き、exporter・MCP サーバー・CLI で共有する。
     """
-    count, until = _rate_limits.get(pid, (0, 0.0))
+    count, until = load_pause(pid)
     if now_ts() < until:
         at = datetime.fromtimestamp(until).strftime("%H:%M")
         raise FetchError(f"レート制限のため取得を休止中です。{at} 以降に再取得します。", "rate_limit")
@@ -1086,10 +1130,10 @@ def fetch_with_pause(pid: str, fn) -> FetchResult:
         if e.kind == "rate_limit":
             pause = max(RATE_LIMIT_PAUSES[min(count, len(RATE_LIMIT_PAUSES) - 1)], e.retry_after or 0.0)
             pause = min(pause, RATE_LIMIT_PAUSE_MAX)
-            _rate_limits[pid] = (count + 1, now_ts() + pause)
+            save_pause(pid, count + 1, now_ts() + pause)
             log(f"{pid}: rate limited, pausing for {pause:.0f}s (Retry-After: {e.retry_after})")
         raise
-    _rate_limits.pop(pid, None)
+    clear_pause(pid)
     return result
 
 
